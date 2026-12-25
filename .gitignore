@@ -1,0 +1,21 @@
+# Python virtualenvs & caches
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Rust build artifacts
+rust-wasm/target/
+
+# Large downloaded/generated datasets & caches (rebuild with data/build_v5_dataset.py)
+data/raw_cache/
+data/*.jsonl
+
+# Temporary audit files
+artifacts/_*.json
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

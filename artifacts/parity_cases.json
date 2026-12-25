@@ -1,0 +1,128 @@
+[
+  {
+    "name": "shot1_hype_rumor_zh",
+    "text": "不是，怎么都在传新一代大模型今晚要空降？！\n\n还以为年底就拿个小版本糊弄我们\n\n结果后台配额里连新标识都被翻出来了？？？\n\n@grok 赶紧核实一下，是真的吗？",
+    "expected_int8": [
+      0.050803884863853455,
+      0.9818960428237915,
+      0.9823559185017716
+    ]
+  },
+  {
+    "name": "shot1_timeline_zh",
+    "text": "卧槽，新模型真要来了？？？\n\n11:20，海外博主晒出配额记录，还在研究这到底是不是个新版本。\n\n18:50，怎么就传成性能直接吊打旗舰，价格还比它便宜了？？？",
+    "expected_int8": [
+      0.06869355589151382,
+      0.9732751846313477,
+      0.9741930959304561
+    ]
+  },
+  {
+    "name": "shot2_parody_shell_zh",
+    "text": "🚨 四步解决模型降智问题 ‼️ ‼️ ‼️\n\n0. 下载客户端\n1. 切换到最高版本\n2. 推理等级拉到最大\n3. （必做）点击桌面小猫向隔壁模型借取智力！\n\n直接超越所有竞品！",
+    "expected_int8": [
+      0.1060492992401123,
+      0.9089198112487793,
+      0.9137493063446414
+    ]
+  },
+  {
+    "name": "shot3_ai_commentary_zh",
+    "text": "10 天前宣称「彻底解决控制难题」的团队，今晚终于交出第一份真机答卷了：18M 参数、纯仿真轨迹、5ms 推理。\n\n先看这次真正硬的部分：\n他没有只剪十几秒高光，而是把 1 倍原速的无剪辑长录像全挂出来了。更值得细看的是多任务抗干扰测试。\n\n但评论区的追问也很现实，两件事依然得分开看：\n第一，目前只有演示视频，论文和代码库都还没放出来，外界没法复现，也看不到失败边界。\n第二，本质上这依然是高频运动小脑，离「彻底改写多模态新时代」的宏大叙事，中间依然隔着长程规划和跨模态泛化这几道墙。\n\n接下来真正定调的，还是论文、开源代码，以及放进标准评测里能跑出什么数。",
+    "expected_int8": [
+      0.7860574722290039,
+      0.8772464990615845,
+      0.9254921523890403
+    ]
+  },
+  {
+    "name": "shot4_punchy_quip_zh",
+    "text": "官方的圣诞彩蛋，被我提前拆了。\n\n扒了一下最新安装包，12 月 25 号重置额度，文案都写好了。\n\n连动画都做完了，输入框上扣了顶帽子。\n\n所以这两天别省着用了，抓紧测。\n\n平时防我跟防贼一样，过节了知道给我戴帽子了。",
+    "expected_int8": [
+      0.04384436830878258,
+      0.31272757053375244,
+      0.3277940832967474
+    ]
+  },
+  {
+    "name": "en_ai_slop_essay",
+    "text": "Everyone is debating the latest browser engine update on the surface, but the real story isn't raw benchmark speed — it's the quiet architecture of local-first computing.\n\nLet's unpack why this actually matters. It doesn't merely optimize legacy pipelines; rather, it redefines what feels possible on consumer hardware. On one hand, memory savings are compelling. On the other hand, ecosystem compatibility remains a sobering hurdle. Ultimately, in an era defined by rapid shifts, durability belongs to those who grasp the deeper paradigm.",
+    "expected_int8": [
+      0.9279271364212036,
+      0.5496772527694702,
+      0.9477355432468144
+    ]
+  },
+  {
+    "name": "en_x_thread_slop",
+    "text": "STOP EVERYTHING. 🚨\n\n99% of developers are profiling CPU bottlenecks completely WRONG.\n\nHere's the exact 3-step playbook (bookmark this before it gets buried!) 🧵👇\n\n1. Delete your old tooling immediately\n2. Turn on the hidden profiler flag\n3. Watch your latency drop 10x overnight!!\n\nLike & RT so your team doesn't miss this!! 🔥",
+    "expected_int8": [
+      0.08054127544164658,
+      0.9698911309242249,
+      0.9711036342829591
+    ]
+  },
+  {
+    "name": "en_hybrid_slop",
+    "text": "🚨 WAKE UP!! 99% of people completely missed the hidden blueprint behind this release ‼️\n\nThis isn't just an incremental patch — it is a paradigm shift redefining the entire industry moat. I stayed up all night unpacking the 3 truths beneath the surface. Save this thread 🧵👇",
+    "expected_int8": [
+      0.154888316988945,
+      0.9614851474761963,
+      0.964467897819441
+    ]
+  },
+  {
+    "name": "trap_zh_isolated_contrast",
+    "text": "查了一小时日志，线上 502 不是数据库连接打满了，而是 Nginx 反代超时默认设成了 30 秒，改成 90 秒重启就恢复正常了。",
+    "expected_int8": [
+      0.057006675750017166,
+      0.02582188881933689,
+      0.06918161013809715
+    ]
+  },
+  {
+    "name": "trap_en_isolated_contrast",
+    "text": "Turns out the build error wasn't a missing Rust crate, it was just an outdated path variable in my Windows shell profile.",
+    "expected_int8": [
+      0.05502263829112053,
+      0.010093120858073235,
+      0.059791523651056
+    ]
+  },
+  {
+    "name": "trap_zh_clean_numbered_list",
+    "text": "本地编译报错复现步骤：\n1. 拉取最新主分支代码\n2. 执行 cargo build --target wasm32-unknown-unknown\n3. 观察链接阶段提示缺少标准库目标\n用 rustup target add 补齐即可解决。",
+    "expected_int8": [
+      0.5534713268280029,
+      0.07425557076931,
+      0.5700499475736276
+    ]
+  },
+  {
+    "name": "trap_en_clean_human_note",
+    "text": "Brewed a light-roast Kenyan pour-over at 91C this morning. Bright citrus upfront, clean finish, though I ground slightly too fine so the drawdown stalled around 3:20. Will go two clicks coarser tomorrow.",
+    "expected_int8": [
+      0.8424792289733887,
+      0.11987046152353287,
+      0.85192027273464
+    ]
+  },
+  {
+    "name": "wild_user_github_issue_rin",
+    "text": "设置中已经选中在前台显示了。前台不显示，我想知道这个页面怎么在rin后台创建，因为一般关于页都是页面，不放转载声明，但是我没发现后台有管理和创建页面的选项？页面自定义的链接中也不显示时间，我想不通过导入的方式，直接在文章中怎么创建？您能明白我的意思吗？\n就是进入后页面的链接直接是 https://347777.xyz/wordpress-js-zhuanyi 这样的而不是 https://347777.xyz/2026/06/about 的，我不知道怎么表述就是不带这个 2026/06/ 的页面，在rin的后台如何创建？\nExpected vs Actual Behavior / 预期行为与实际结果\n页面在文章中不显示是逻辑是对的，但是后台怎么创建页面？我刚开始以为rin不支持页面，后来导入了wordpress后发现是支持的。在文章编辑页看了也没有什么特殊选项啊。",
+    "expected_int8": [
+      0.05406678095459938,
+      0.03302968293428421,
+      0.06968871810563759
+    ]
+  },
+  {
+    "name": "wild_en_github_issue",
+    "text": "When running vite build with custom base path '/docs/', dynamic CSS imports resolve relative to the root domain instead of the configured base URL. I checked rollupOptions and assetsDir, neither changes the emitted chunk URL. Expected: CSS chunks respect base='/docs/'. Actual: browser fetches '/assets/index.css' and gets a 404. Has anyone hit this on Vite 6?",
+    "expected_int8": [
+      0.04219634458422661,
+      0.014800314791500568,
+      0.0492842423885283
+    ]
+  }
+]

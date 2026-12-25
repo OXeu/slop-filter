@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <title>SlopFilter — &lt;500KB 中英双语 WASM Tiny Transformer 实时打分测试</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <main class="container">
+    <header class="hero">
+      <div class="hero-top">
+        <h1>SlopFilter <span class="badge">Scheme 3 · Rust/WASM</span></h1>
+        <p id="engine-status" class="status-pill" aria-live="polite">待机（首次推理时按需加载 WASM 模型）</p>
+      </div>
+      <p class="subtitle">
+        纯本地浏览器端推理（Web Worker 离主线程 + Rust SIMD128 WASM + 逐通道 int8 双哈希 Tiny Transformer），无词表文件，无需后端。
+      </p>
+      <div id="meta-strip" class="meta-strip" hidden>
+        <span id="meta-size"></span>
+        <span id="meta-arch"></span>
+        <span id="meta-load"></span>
+      </div>
+    </header>
+
+    <section class="card">
+      <div class="preset-header">
+        <h2>快速测试样本（覆盖截图风格、英文 AI Slop 与防误杀陷阱）</h2>
+        <button id="btn-bench" type="button" class="btn-secondary">浏览器端压测 600 次</button>
+      </div>
+      <div id="preset-grid" class="preset-grid" role="group" aria-label="预设样本"></div>
+
+      <label for="input-text" class="field-label">输入任意中文 / 英文推文或长文（保留原始换行与标点）：</label>
+      <textarea
+        id="input-text"
+        rows="8"
+        placeholder="粘贴任意 X 推文、公众号段落或英文 Thread，实时在浏览器本地毫秒级打分..."
+      ></textarea>
+
+      <div class="controls-row">
+        <div class="slider-wrap">
+          <label for="threshold-slider">
+            折叠拦截阈值：<strong id="threshold-val">0.65</strong>
+          </label>
+          <input id="threshold-slider" type="range" min="0.20" max="0.90" step="0.05" value="0.65" />
+        </div>
+        <div class="action-buttons">
+          <button id="btn-clear" type="button" class="btn-secondary">清空</button>
+          <button id="btn-score" type="button" class="btn-primary">立即打分</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="card results-card" aria-live="polite">
+      <div class="verdict-row">
+        <div>
+          <span class="verdict-label">实时判定结果</span>
+          <div id="verdict-badge" class="verdict-badge neutral">等待输入</div>
+        </div>
+        <div class="timing-box">
+          <div>推理耗时：<strong id="metric-ms">—</strong></div>
+          <div>Token 窗口：<strong id="metric-tokens">—</strong></div>
+        </div>
+      </div>
+
+      <div class="bars">
+        <div class="bar-item">
+          <div class="bar-head">
+            <span>维度 A · AI 腔 / 洗稿修辞（如「不是…而是…」堆砌、宏大叙事）</span>
+            <strong id="val-a">0.000</strong>
+          </div>
+          <div class="bar-track"><div id="bar-a" class="bar-fill fill-a"></div></div>
+        </div>
+
+        <div class="bar-item">
+          <div class="bar-head">
+            <span>维度 B · 新闻学 / 流量模板（情绪引战、感叹问号轰炸、营销清单）</span>
+            <strong id="val-b">0.000</strong>
+          </div>
+          <div class="bar-track"><div id="bar-b" class="bar-fill fill-b"></div></div>
+        </div>
+
+        <div class="bar-item">
+          <div class="bar-head">
+            <span>综合烦人度总分（Combined Calibrated Score）</span>
+            <strong id="val-c">0.000</strong>
+          </div>
+          <div class="bar-track"><div id="bar-c" class="bar-fill fill-c"></div></div>
+        </div>
+      </div>
+
+      <div id="bench-box" class="bench-box" hidden></div>
+    </section>
+  </main>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
