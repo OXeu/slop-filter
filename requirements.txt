@@ -1,0 +1,8 @@
+# Core ML, training, quantization & evaluation dependencies for SlopFilter
+# Tested on Python 3.13 (CPU or CUDA PyTorch build both work)
+numpy>=1.26
+scipy>=1.13
+scikit-learn>=1.5
+lightgbm>=4.3
+joblib>=1.4
+torch>=2.4

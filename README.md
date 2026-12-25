@@ -40,7 +40,14 @@ Trained on `data/real_v5_dataset.jsonl` (**19,584** bilingual samples: `train=14
 
 ## Quick Start
 
-### 1. Build Multi-Model Dataset & Audit Leakage
+### 0. Setup Python Environment (for Re-Training / Evaluation)
+```powershell
+python -m venv .venv
+.venv\Scripts\pip.exe install -r requirements.txt
+```
+
+### 1. Restore Pre-Built v7.0 Dataset (Recommended) or Rebuild
+Download `real_v5_dataset.jsonl.gz` (and optionally `v7_custom_llm_and_human_corpora.tar.gz`) from [GitHub Releases (`v7.0.2`)](https://github.com/OXeu/slop-filter/releases/tag/v7.0.2) into `data/`, or rebuild from scratch:
 ```powershell
 .venv\Scripts\python.exe data\build_v5_dataset.py
 ```
