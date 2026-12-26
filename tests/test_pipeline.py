@@ -269,3 +269,22 @@ def test_gpu_smoke_distill_and_export_parity_fixture(tmp_path: Path):
     )
     assert out_sfm.is_file() and parity_json.is_file() and (tmp_path / "parity_cases.tsv").is_file()
     assert report["vocab_size"] == 10
+
+
+def test_sync_dataset_hf_token_precedence(tmp_path: Path):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("sync_dataset", ROOT / "scripts" / "sync_dataset.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    env1 = tmp_path / ".env"
+    env2 = tmp_path / ".env.local"
+    env1.write_text("HF_API_TOKEN=tok-from-env\n", encoding="utf-8")
+    env2.write_text("HF_API_TOKEN=tok-from-local\n", encoding="utf-8")
+    assert mod.load_hf_token(env_files=(env1,), environ={}) == "tok-from-env"
+    assert mod.load_hf_token(env_files=(env1, env2), environ={}) == "tok-from-local"
+    assert mod.load_hf_token(env_files=(env1, env2), environ={"HF_API_TOKEN": "tok-from-shell"}) == "tok-from-shell"
+    with pytest.raises(RuntimeError):
+        mod.load_hf_token(env_files=(tmp_path / "missing.env",), environ={})

@@ -48,3 +48,16 @@ Compiles `dist/slop_filter_wasm.wasm` with SIMD128, compresses `.wasm` and `.sfm
 ```bash
 gh release create v1.0.0 dist/release/* --title "SlopFilter v1.0.0"
 ```
+
+## Dataset Backup & Restore (`scripts/sync_dataset.py`)
+
+Large corpora and soft labels stay out of Git and can be backed up to a **private** Hugging Face Dataset repository using `HF_API_TOKEN` in `.env` (or `.env.local` / shell env):
+
+```bash
+# Upload annotated pool, unlabeled pool, calibrated Teacher logits, and optional raw JSONL cache
+python scripts/sync_dataset.py push --repo <user>/slop-filter-dataset --private --include-raw-cache
+
+# Restore and SHA-256 verify on another machine into work/ (and optionally data/raw_cache/)
+python scripts/sync_dataset.py pull --repo <user>/slop-filter-dataset
+python scripts/sync_dataset.py pull --repo <user>/slop-filter-dataset --include-raw-cache
+```
