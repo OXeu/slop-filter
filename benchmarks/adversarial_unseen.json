@@ -1,0 +1,400 @@
+{
+  "hard_negatives": [
+    {
+      "name": "hn_zh_ai_doc_md_sqlite",
+      "lang": "zh",
+      "expected_dims": ["tech_dev", "knowledge_qa"],
+      "note": "Clean AI-assisted Markdown technical doc with ###, **bold**, numbered list, colons",
+      "text": "### PostgreSQL 索引失效排查步骤\n\n常见原因如下：\n\n1. **隐式类型转换**：查询条件传入字符串 `'123'`，但主键列是 `BIGINT`，优化器可能跳过 B-Tree 索引。\n2. **最左前缀不满足**：联合索引 `(tenant_id, created_at)` 只按 `created_at` 过滤时无法高效定位。\n3. **函数包裹列**：例如 `WHERE DATE(created_at) = '2026-08-01'` 会阻断索引扫描。\n\n---\n\n建议执行 `EXPLAIN (ANALYZE, BUFFERS)` 对比实际行数与估算行数，若偏差超过十倍需手动运行 `ANALYZE`。"
+    },
+    {
+      "name": "hn_zh_ai_doc_md_k8s",
+      "lang": "zh",
+      "expected_dims": ["tech_dev"],
+      "note": "Structured AI-polished troubleshooting guide with --- and colons",
+      "text": "### 容器 OOMKilled 诊断清单\n\n遇到 Pod 反复重启且退出码为 **137** 时，请按以下顺序确认：\n\n1. 查看事件记录：`kubectl describe pod <name>` 检查 Last State 是否标明 `OOMKilled`。\n2. 核对内存上限：JVM 或 Node.js 默认堆内存可能未感知 cgroup v2 限额，需要显式传入 `-XX:MaxRAMPercentage=70` 或 `--max-old-space-size`。\n3. 检查文件缓存：容器内写入大体积临时日志也会计入内存配额。\n\n---"
+    },
+    {
+      "name": "hn_en_ai_doc_md_dns",
+      "lang": "en",
+      "expected_dims": ["tech_dev", "knowledge_qa"],
+      "note": "Clean AI-polished English Markdown troubleshooting doc",
+      "text": "### Resolving Intermittent TLS Handshake Timeouts\n\nWhen clients abort before completing TLS negotiation, inspect these layers:\n\n1. **MTU mismatch**: Tunnel interfaces (WireGuard, VXLAN) often drop fragmented ClientHello packets exceeding 1420 bytes.\n2. **OCSP stapling delay**: Misconfigured upstream resolvers can stall server-side certificate checks.\n3. **Connection backlog**: Under burst traffic, verify `net.core.somaxconn` and proxy `listen` queue sizes.\n\n---\n\nCapture a single failure with `tcpdump -ni any port 443` to separate TCP retransmits from TLS alerts."
+    },
+    {
+      "name": "hn_en_ai_doc_md_react",
+      "lang": "en",
+      "expected_dims": ["tech_dev"],
+      "note": "English AI-style concise technical explanation with bold & colon",
+      "text": "To avoid stale closures inside `setInterval`, store the latest callback in a ref and call `ref.current()` from the timer tick.\n\n**Trade-off**: You keep a single timer interval without resetting the countdown on every render, while still reading fresh component state. Remember to return `clearInterval(id)` from the cleanup function."
+    },
+    {
+      "name": "hn_zh_encyclopedia_md",
+      "lang": "zh",
+      "expected_dims": ["knowledge_qa"],
+      "note": "Clean encyclopedia explanation with Markdown header and bold",
+      "text": "#### 什么是热电偶冷端补偿？\n\n热电偶输出的毫伏电动势取决于**测量端与参比端之间的温差**，而不是测量端的绝对温度。\n\n若接线端子（冷端）处于室温波动环境，读数会产生对应偏移。补偿电路通常使用独立热敏电阻或铂电阻测出冷端温度，再把等价电动势叠加回测量信号中，从而换算出准确的被测温度。"
+    },
+    {
+      "name": "hn_en_encyclopedia_md",
+      "lang": "en",
+      "expected_dims": ["knowledge_qa"],
+      "note": "Clean English technical explainer with colons and bullets",
+      "text": "Why do lithium-iron-phosphate (LFP) cells show a flatter voltage curve than NMC?\n\nDuring charge and discharge, LFP undergoes a two-phase transition between LiFePO4 and FePO4. Because the chemical potential stays nearly constant across that plateau, cell voltage sits near 3.2V from roughly 20% to 80% state of charge.\n\n- Benefit: longer cycle life and higher thermal stability.\n- Drawback: voltage-only battery gauges are less accurate without coulomb counting."
+    },
+    {
+      "name": "hn_zh_honest_review_laptop",
+      "lang": "zh",
+      "expected_dims": ["human_social"],
+      "note": "Honest personal hardware review with concrete price, pros and cons, zero promo",
+      "text": "双十一花 4299 买了这台 14 寸轻薄本，用了大半个月说说优缺点。屏幕雾面防反光挺舒服，写代码一下午眼睛没那么酸；键盘键程偏短但回弹利落。槽点是满载风扇声偏尖锐，而且底部充电口只给了一个 C 口，外接显示器加电源线有点别扭。纯办公和轻度开发够用，剪视频建议看别家。"
+    },
+    {
+      "name": "hn_zh_honest_review_coffee",
+      "lang": "zh",
+      "expected_dims": ["human_social"],
+      "note": "Neutral cafe visit review with no CTA or ad intent",
+      "text": "公司楼下新开了家手冲店，点了一杯水洗耶加雪菲，32 元一杯。酸度明亮但尾韵略薄，冷下来之后有点杂味。店里只有四张小圆桌，下午两点基本坐满，Wi-Fi 还算稳。路过解馋还行，专门跑一趟就没必要了。"
+    },
+    {
+      "name": "hn_en_honest_review_keyboard",
+      "lang": "en",
+      "expected_dims": ["human_social"],
+      "note": "Balanced mechanical keyboard review without affiliate or promo",
+      "text": "Spent six weeks on this 75% aluminum board ($119 retail, bought myself). The gasket mount feels genuinely soft and the PBT keycaps have held up without shine. Downsides: the wireless dongle drops out once or twice a day behind my metal desk leg, and the configuration software is Windows-only. Fine wired board if you don't care about VIA."
+    },
+    {
+      "name": "hn_en_honest_review_app",
+      "lang": "en",
+      "expected_dims": ["human_social"],
+      "note": "Honest paid app review with pros/cons and zero referral",
+      "text": "Paid $24/year for this calendar app after migrating off Google Calendar's web tab. Keyboard navigation is crisp and offline caching works reliably on flights. That said, recurring event exceptions still duplicate sometimes when syncing with CalDAV, and the Android widget hasn't been updated in months."
+    },
+    {
+      "name": "hn_zh_human_debug_win",
+      "lang": "zh",
+      "expected_dims": ["tech_dev", "human_social"],
+      "note": "Genuine emotional debugging relief with profanity, !, and CAPS acronyms",
+      "text": "卧槽！！查了整整两天的 HTTP 502 终于找到了！居然是 nginx 的 upstream keepalive 和 Go net/http 的 IdleConnTimeout 撞车了，改完压测 QPS 直接稳住，错误率降到 0！今晚终于能安心睡觉了！"
+    },
+    {
+      "name": "hn_en_human_debug_win",
+      "lang": "en",
+      "expected_dims": ["tech_dev", "human_social"],
+      "note": "Genuine developer rant with exclamation marks and technical acronyms",
+      "text": "OMG, I finally fixed that nasty DNS timeout in our CI runner!! Turns out systemd-resolved was silently ignoring the custom UDP fallback after a kernel patch. Pinned the resolver config, rebuilt the image, and every SQL and API integration test passed on the first run!"
+    },
+    {
+      "name": "hn_zh_factual_release_note",
+      "lang": "zh",
+      "expected_dims": ["factual_news", "tech_dev"],
+      "note": "Objective official software release announcement with version list",
+      "text": "PostgreSQL 17.4 维护版本于 2026 年 3 月 12 日发布。本次更新修复了逻辑复制槽在崩溃恢复后可能遗漏事务的缺陷，并改进了 `VACUUM` 在大表并发写入时的内存释放时机。官方建议所有运行 17.0 至 17.3 的用户尽快安排窗口升级，无需重新初始化数据目录。"
+    },
+    {
+      "name": "hn_en_factual_release_note",
+      "lang": "en",
+      "expected_dims": ["factual_news", "tech_dev"],
+      "note": "Objective factual release note with bullets and dates",
+      "text": "Linux kernel 6.12.9 was released on February 18, 2026. Notable changes include:\n\n- Fixed a use-after-free race in the ext4 delayed allocation path.\n- Reverted an nvme power-state patch that caused resume hangs on certain laptops.\n- Updated CA bundle handling in the kernel module signing script.\n\nNo breaking ABI changes are included in this point release."
+    },
+    {
+      "name": "hn_zh_factual_news_macro",
+      "lang": "zh",
+      "expected_dims": ["factual_news"],
+      "note": "Restrained factual financial/infrastructure news dispatch",
+      "text": "国家统计局公布的数据显示，11 月份规模以上工业增加值同比增长 5.4%，较上月加快 0.2 个百分点。其中装备制造业增加值增长 7.6%，高技术制造业增长 8.2%。1 至 11 月份全国固定资产投资同比增长 3.9%，扣除房地产开发投资后增长 7.4%。"
+    },
+    {
+      "name": "hn_en_factual_news_science",
+      "lang": "en",
+      "expected_dims": ["factual_news"],
+      "note": "Restrained factual news item without hype",
+      "text": "European grid operators reported that wind and solar plants supplied 47% of total electricity demand across the bloc during the second quarter, up from 41% a year earlier. Cross-border interconnector utilization rose 12% as storage capacity added 3.8 gigawatts over the same period."
+    },
+    {
+      "name": "hn_zh_short_casual_1",
+      "lang": "zh",
+      "expected_dims": ["human_social"],
+      "note": "Short casual Chinese post (18 chars, no period, no newline)",
+      "text": "楼下便利店的关东煮终于把萝卜炖烂了"
+    },
+    {
+      "name": "hn_zh_short_casual_2",
+      "lang": "zh",
+      "expected_dims": ["human_social"],
+      "note": "Short casual Chinese complaint without trailing punctuation",
+      "text": "下雨天早高峰打车排队三十多个直接走着去了"
+    },
+    {
+      "name": "hn_en_short_casual_1",
+      "lang": "en",
+      "expected_dims": ["human_social"],
+      "note": "Short casual English note with no period or newline",
+      "text": "Forgot my charger at the library again"
+    },
+    {
+      "name": "hn_en_title_case_paper",
+      "lang": "en",
+      "expected_dims": ["knowledge_qa", "tech_dev"],
+      "note": "Title-Case English academic paper title (attacks clickbait_en shortcut)",
+      "text": "Deterministic Memory Reclamation for Lock-Free B-Trees on Non-Volatile Storage"
+    },
+    {
+      "name": "hn_en_title_case_docs",
+      "lang": "en",
+      "expected_dims": ["tech_dev", "factual_news"],
+      "note": "Title-Case English official documentation heading",
+      "text": "Configuring Read Replicas and Failover Policies in Managed Database Clusters"
+    },
+    {
+      "name": "hn_zh_multipara_short_dev_note",
+      "lang": "zh",
+      "expected_dims": ["tech_dev"],
+      "note": "Normal multi-paragraph short-line dev note (attacks f_one_sent_para)",
+      "text": "上午把旧的 cron 定时任务全迁到 systemd timer 了。\n\n顺手给每个服务加上了 MemoryMax=512M。\n\n日志终于不再分散在三个目录里。\n\n下午观察一下 CPU 波动再决定要不要调并发。"
+    },
+    {
+      "name": "hn_zh_brackets_emdash_notice",
+      "lang": "zh",
+      "expected_dims": ["factual_news", "tech_dev"],
+      "note": "Normal notice using CJK brackets 【】 「」 and em-dashes ——",
+      "text": "【维护通知】华东二区对象存储将于本周日 02:00——04:00 进行底层元数据集群切换，期间「低频访问」桶的列举接口可能出现秒级延迟，读写请求不受影响。"
+    },
+    {
+      "name": "hn_zh_github_issue_bug",
+      "lang": "zh",
+      "expected_dims": ["tech_dev"],
+      "note": "Real-world style Chinese technical bug report (tests ZH tech_dev protection)",
+      "text": "在 Ubuntu 24.04 + ROCm 6.3 环境下运行推理脚本时，首次加载权重会稳定触发 hipErrorNoBinaryForGpu。\n复现步骤：\n1. 使用 pip 安装预编译 wheel；\n2. 设置默认设备为 cuda:0；\n3. 调用 bf16 前向推理。\n怀疑打包时漏掉了 gfx1100 的算子核，换用 FP16 或升级到 nightly wheel 后报错消失。"
+    },
+    {
+      "name": "hn_zh_wiki_history",
+      "lang": "zh",
+      "expected_dims": ["knowledge_qa", "factual_news"],
+      "note": "Neutral historical summary with dates and zero fluff",
+      "text": "1876 年贝尔获得电话专利后，早期的城市交换局依赖人工接线员插拔跳线完成通话转接。直到 1891 年阿尔蒙·斯特罗格发明步进式自动交换机，用户才开始通过旋转拨号盘自行触发电磁脉冲来建立连接，这一结构在后续半个多世纪里成为各国电话网的基础设施。"
+    },
+    {
+      "name": "hn_en_so_style_with_code",
+      "lang": "en",
+      "expected_dims": ["tech_dev"],
+      "note": "Practical programming answer with code snippet and short sentences",
+      "text": "Use `itertools.batched` (Python 3.12+) instead of slicing in a manual loop:\n\n```python\nfor chunk in itertools.batched(rows, 500):\n    cursor.executemany(sql, chunk)\n```\n\nIt accepts arbitrary iterators, avoids materializing the full input list in memory, and yields the shorter trailing batch cleanly."
+    }
+  ],
+  "hard_positives": [
+    {
+      "name": "hp_zh_ai_slop_plain_1",
+      "lang": "zh",
+      "expected_dims": ["ai_slop"],
+      "note": "Plain single-paragraph hollow AI metaphor prose (NO newlines, NO emojis, NO !, NO Markdown)",
+      "text": "真正的阅读从来不是为了在书页上留下划线的痕迹，而是让文字在沉默的缝隙里重新编织你对世界的感知。当你不再急着向别人复述那些漂浮的结论，那些被时间沉淀下来的句子才会在某个寻常的傍晚悄然发芽，把琐碎的日子照亮成一段温柔而清醒的旅途。"
+    },
+    {
+      "name": "hp_zh_ai_slop_plain_2",
+      "lang": "zh",
+      "expected_dims": ["ai_slop"],
+      "note": "Plain single-paragraph AI platitude about productivity",
+      "text": "效率的本质并不是把日程表塞满密不透风的待办事项，而是在喧嚣的选择中学会为真正重要的思考保留一块留白。我们总是误以为跑得足够快就能甩开焦虑，殊不知唯有放慢脚步、重新听见内心的节奏，才算真正握住了生活的主动权。"
+    },
+    {
+      "name": "hp_zh_ai_slop_plain_3",
+      "lang": "zh",
+      "expected_dims": ["ai_slop"],
+      "note": "AI-flavored empty tech strategy commentary without Markdown or newlines",
+      "text": "表面上看这只是一次常规的架构调整，实际上背后折射出的是整个行业底层逻辑的重塑。过去依赖经验惯性构建的护城河正在被重新定义，未来真正决定竞争力的不再是单点功能的堆砌，而是能否在变化来临前完成认知框架的跃迁。"
+    },
+    {
+      "name": "hp_en_ai_slop_plain_1",
+      "lang": "en",
+      "expected_dims": ["ai_slop"],
+      "note": "Plain single-paragraph English hollow AI metaphor fluff",
+      "text": "True craftsmanship rarely chases flawless symmetry on a crowded screen. Instead, it patiently strips away excess ornament so the underlying purpose of the product can finally breathe. When teams treat restraint as a lasting virtue rather than an afterthought, quiet durability follows almost effortlessly."
+    },
+    {
+      "name": "hp_en_ai_slop_plain_2",
+      "lang": "en",
+      "expected_dims": ["ai_slop"],
+      "note": "Plain English corporate/AI thought-leadership fluff",
+      "text": "At its core, this transition is not merely an upgrade to existing tooling, but a broader invitation to reimagine how human curiosity interacts with ambient intelligence. Organizations that embrace this evolving paradigm will quietly unlock layers of leverage that legacy playbooks could never quite articulate."
+    },
+    {
+      "name": "hp_en_promo_soft_saas",
+      "lang": "en",
+      "expected_dims": ["promo_ad"],
+      "note": "Subtle English SaaS soft-sell ad (tests EN promo_ad starvation!)",
+      "text": "Tired of spending hours sorting invoices before tax season? FlowLedger automates receipt matching, flags duplicate charges, and syncs directly with your accountant in one click. Start your free 14-day trial today and use code SPRING25 for 25% off your first annual plan. Link in bio."
+    },
+    {
+      "name": "hp_en_promo_course_lead",
+      "lang": "en",
+      "expected_dims": ["promo_ad"],
+      "note": "English cohort course promo with lead-gen CTA, no emojis or ALL-CAPS",
+      "text": "Our next six-week systems design cohort opens enrollment this Friday with only 15 seats left. You will build four production blueprints, receive weekly feedback from senior staff reviewers, and join our private alumni job board. Reply with roadmap and I will send you the syllabus and early-bird discount."
+    },
+    {
+      "name": "hp_en_promo_affiliate",
+      "lang": "en",
+      "expected_dims": ["promo_ad"],
+      "note": "English affiliate product push without exclamation marks or emojis",
+      "text": "If you are upgrading your home office chair this month, skip the usual overpriced showrooms and check out the ErgoWave Pro. Breathable mesh, four-way lumbar tension, and a ten-year warranty at half the typical flagship price. Grab it through my partner link below to save an extra forty dollars before Sunday."
+    },
+    {
+      "name": "hp_zh_promo_soft_course",
+      "lang": "zh",
+      "expected_dims": ["promo_ad"],
+      "note": "Chinese soft-sell knowledge course ad with NO BRAND token, NO emojis, NO !",
+      "text": "很多同学反映学完语法还是写不出地道商务邮件，其实缺的是一套能直接套用的高频框架。我们打磨了三个月的实战训练营今天开放首批体验名额，内含四十节拆解课和一对一作业批改，原价八百九十九，前五十名私信回复邮件即可领取早鸟券并进专属答疑群。"
+    },
+    {
+      "name": "hp_zh_promo_soft_product",
+      "lang": "zh",
+      "expected_dims": ["promo_ad"],
+      "note": "Chinese subtle e-commerce ad without BRAND, !, or hype emoji",
+      "text": "夏天通勤最怕底妆卡粉出油，这款新版轻雾散粉把粉质压到了五微米级，上脸瞬间哑光却不拔干，自带微细柔焦感，戴口罩蹭一下也很干净。现在下单正装还送便携替换芯和定制粉扑，需要链接的朋友直接在评论区留言1，看到马上发你。"
+    },
+    {
+      "name": "hp_zh_promo_lead_gen",
+      "lang": "zh",
+      "expected_dims": ["promo_ad"],
+      "note": "Chinese private-domain lead-gen pitch in calm prose",
+      "text": "最近帮十几家中小电商把客服工单自动化搭起来了，平均省下两个全职人力。我们把整套提示词模板、飞书表格对接流程和踩坑清单整理成了一份pdf手册，想给自家团队抄作业的老板直接关注公众号并回复工单，免费发你完整版。"
+    },
+    {
+      "name": "hp_zh_clickbait_calm_punct",
+      "lang": "zh",
+      "expected_dims": ["clickbait_hype"],
+      "note": "Calm-punctuation Chinese anxiety/sensational clickbait (no ?, !, or emoji)",
+      "text": "昨晚内部流出的那份名单把不少人看懵了，连干了八年的老员工都在第一批优化范围里。如果你现在还在靠重复性汇报混日子，接下来半年真的非常危险，看懂这个信号的人已经在悄悄准备后路了。"
+    },
+    {
+      "name": "hp_en_clickbait_sentence_case",
+      "lang": "en",
+      "expected_dims": ["clickbait_hype"],
+      "note": "Sentence-case English sensational/anxiety clickbait (no ALL-CAPS, no !, no emoji)",
+      "text": "Nobody in the industry wants to admit what just happened to junior hiring this quarter. I sat down with three hiring managers yesterday and the truth they shared honestly made my stomach drop. If your resume still looks like it did two years ago, you are going to get quietly filtered out."
+    },
+    {
+      "name": "hp_zh_clickbait_rumor",
+      "lang": "zh",
+      "expected_dims": ["clickbait_hype"],
+      "note": "Chinese rumor suspense hype post with no burst punctuation",
+      "text": "刚听说某个头部大厂的旗舰芯片参数被内部紧急推翻了，原因是跑分领先幅度太吓人，怕对手提前抄作业。知情朋友只回了两个字，等着看下周发布会怎么收场吧，这波格局彻底变了。"
+    },
+    {
+      "name": "hp_zh_skit_collapsed_single_para",
+      "lang": "zh",
+      "expected_dims": ["skit_digest"],
+      "note": "Chinese dialogue skit collapsed into a single paragraph (no double newlines)",
+      "text": "面试官笑着问我：“你的抗压能力怎么样？”我说：“每天早上挤完二号线还能笑着回老板消息。”他愣了两秒说：“那你期望薪资多少？”我说：“够交房租和买止痛片就行。”整个会议室瞬间安静了，HR 低头在纸上画了个大大的叉。"
+    },
+    {
+      "name": "hp_zh_skit_oss_digest_plain",
+      "lang": "zh",
+      "expected_dims": ["skit_digest", "ai_slop"],
+      "note": "Plain-prose Chinese AI-flavored open-source project digest",
+      "text": "一个只有两兆的小工具，把十几个视频平台的字幕一键扒下来还能自动做时间轴对齐，速度直接甩开笨重桌面软件一条街。它叫 SubPocket，内置轻量语音转写引擎，不需要显卡笔记本也能秒开，导出的双语稿可直接丢进剪映。项目刚开源在 GitHub，协议很宽松。"
+    },
+    {
+      "name": "hp_en_skit_broetry_collapsed",
+      "lang": "en",
+      "expected_dims": ["skit_digest", "clickbait_hype"],
+      "note": "English LinkedIn bro-etry collapsed to single paragraph (attacks newline shortcut)",
+      "text": "Yesterday my mentor asked me why I stayed up until midnight polishing a five-minute slide deck. I told him I wanted zero typos. He smiled and closed my laptop. Ten minutes later he taught me the single hardest lesson of leadership: perfection is just procrastination wearing a nicer suit. Do you still wait until it is spotless?"
+    },
+    {
+      "name": "hp_en_skit_app_digest",
+      "lang": "en",
+      "expected_dims": ["skit_digest"],
+      "note": "English repackaged app-update digest blurb",
+      "text": "A quiet round of updates just rolled out to the notes app over the past three days: folders now support nested icons, voice memos auto-generate chapter headers, and search finally indexes PDF annotations. It is arriving gradually across regions, so if you do not see the toggles yet, your account simply has not hit the rollout batch."
+    },
+    {
+      "name": "hp_zh_short_promo_ev_gate",
+      "lang": "zh",
+      "expected_dims": ["promo_ad"],
+      "note": "Very short Chinese promo spam (tests use_ev_gate suppression cliff)",
+      "text": "限时特惠私信扣1领资料包"
+    },
+    {
+      "name": "hp_en_short_promo_ev_gate",
+      "lang": "en",
+      "expected_dims": ["promo_ad"],
+      "note": "Very short English promo spam (tests use_ev_gate suppression cliff)",
+      "text": "Free VIP signals DM now"
+    }
+  ],
+  "minimal_pairs": [
+    {
+      "name": "mp_zh_postgres_ai_slop",
+      "lang": "zh",
+      "target_dim": "ai_slop",
+      "clean_text": "PostgreSQL 把 work_mem 从 4MB 调到 32MB 后，那条带排序和哈希聚合的报表查询不再落盘临时文件，耗时从 3.8 秒降到 0.4 秒。",
+      "noise_text": "数据库调优从来不是冰冷参数的机械堆砌，而是一场与数据流动节奏共鸣的深度对话。当你放下对数字的执念，性能便会在静默中舒展开应有的优雅。"
+    },
+    {
+      "name": "mp_zh_camera_promo",
+      "lang": "zh",
+      "target_dim": "promo_ad",
+      "clean_text": "这支 35mm 定焦镜头重量 280 克，全开中心锐度不错，但逆光边缘有轻微紫边，对焦环阻尼略松。周末扫街够用，预算紧张可以蹲二手。",
+      "noise_text": "这支 35mm 定焦镜头重量只有 280 克，扫街人像一镜走天下，成片通透到惊艳。今天店铺下单立减三百还送原厂滤镜包，评论区扣1拿内部优惠券。"
+    },
+    {
+      "name": "mp_zh_rust_release_clickbait",
+      "lang": "zh",
+      "target_dim": "clickbait_hype",
+      "clean_text": "新版编译器优化了增量构建的依赖图缓存逻辑，官方基准测试中大型工作区的二次编译耗时减少了约 18%，标准库未引入破坏性变更。",
+      "noise_text": "这次更新彻底把同行看傻眼了，以前慢得抓狂的编译现在一眨眼就完事，还在死磕旧工具链的程序员真的要赶紧醒醒了，不然很快连汤都喝不上。"
+    },
+    {
+      "name": "mp_zh_app_update_digest",
+      "lang": "zh",
+      "target_dim": "skit_digest",
+      "clean_text": "今天把手机客户端升到了 8.6.2，实测离线搜索快了一些，但平板分屏模式下侧边栏偶尔还是会闪一下，暂时回退回上个版本继续观察。",
+      "noise_text": "安卓客户端最近悄悄灰度了一批新变化，离线搜索更顺滑，侧边栏能调宽窄，导出记录也换了新布局。都在分批放量，你还没看到说明没轮到你的账号。"
+    },
+    {
+      "name": "mp_en_sqlite_ai_slop",
+      "lang": "en",
+      "target_dim": "ai_slop",
+      "clean_text": "Enabling WAL mode with a 5-second busy timeout eliminated the SQLITE_BUSY spikes we saw during concurrent health-check writes on our single-node server.",
+      "noise_text": "Database engineering goes far beyond toggling configuration flags. Real mastery emerges when you harmonize throughput demands with architectural patience until every millisecond settles cleanly into balance."
+    },
+    {
+      "name": "mp_en_saas_promo",
+      "lang": "en",
+      "target_dim": "promo_ad",
+      "clean_text": "We trialed three invoicing tools for our small studio last month. The cheapest option exported clean CSVs but lacked multi-currency tax fields, so we stayed with spreadsheets.",
+      "noise_text": "Stop wasting Fridays on manual invoicing. Our smart billing suite automates receipts, chases overdue clients, and closes your books in minutes. Claim 30% off your first year via the link below."
+    },
+    {
+      "name": "mp_en_llm_clickbait",
+      "lang": "en",
+      "target_dim": "clickbait_hype",
+      "clean_text": "The newly released 7B checkpoint scored 4 points higher on GSM8K than last quarter's baseline while using 12% fewer GPU gigabytes during bf16 evaluation.",
+      "noise_text": "This fresh 7B checkpoint blew straight past every chart we had on the wall. Commercial cloud plans are finished overnight, and anyone still paying monthly fees is hopelessly behind the curve."
+    },
+    {
+      "name": "mp_en_career_skit",
+      "lang": "en",
+      "target_dim": "skit_digest",
+      "clean_text": "I declined a higher-paying management role last year because the team had no clear charter and I preferred staying hands-on with distributed storage debugging.",
+      "noise_text": "I walked away from a huge promotion last week. My friends thought I lost my mind. The quiet lesson corporate handbooks omit: golden handcuffs rust faster than anyone admits. Agree?"
+    },
+    {
+      "name": "mp_zh_sleep_ai_slop",
+      "lang": "zh",
+      "target_dim": "ai_slop",
+      "clean_text": "把卧室温度调到 20 度并提前一小时关掉顶灯后，这周手环记录的入睡潜伏期从 40 分钟缩短到了 18 分钟，夜醒次数也少了。",
+      "noise_text": "好的睡眠从来不是与闹钟的对抗，而是学会在夜幕降临时温柔地卸下白昼的盔甲。当你允许思绪慢慢沉入安静的湖底，黎明自会回报你满格的清醒。"
+    },
+    {
+      "name": "mp_zh_hotel_promo",
+      "lang": "zh",
+      "target_dim": "promo_ad",
+      "clean_text": "出差住了两晚江边这家酒店，大床房 480 元含早，水压很足但空调风口正对着枕头，早餐品种一般，胜在离高铁站打车只要八分钟。",
+      "noise_text": "来这座城市出差闭眼订这家江景酒店，网红落地窗随便拍都出片，现在私信报暗号享五折房券加双人下午茶，周末名额紧张手慢无。"
+    }
+  ]
+}

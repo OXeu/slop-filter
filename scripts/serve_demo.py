@@ -1,4 +1,4 @@
-"""Minimal zero-dependency local HTTP server with proper application/wasm MIME type."""
+"""Minimal local HTTP server with proper WASM/SFM/gzip MIME types for demo & userscript testing."""
 
 from __future__ import annotations
 
@@ -17,10 +17,15 @@ class WasmHandler(http.server.SimpleHTTPRequestHandler):
         ".mjs": "application/javascript; charset=utf-8",
         ".js": "application/javascript; charset=utf-8",
         ".sfm": "application/octet-stream",
+        ".gz": "application/octet-stream",
     }
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(ROOT), **kwargs)
+
+    def end_headers(self) -> None:
+        self.send_header("Access-Control-Allow-Origin", "*")
+        super().end_headers()
 
 
 class ReusableTCPServer(socketserver.TCPServer):
@@ -29,8 +34,9 @@ class ReusableTCPServer(socketserver.TCPServer):
 
 def main() -> None:
     with ReusableTCPServer(("127.0.0.1", PORT), WasmHandler) as httpd:
-        print(f"Serving SlopFilter demo at http://127.0.0.1:{PORT}/web-demo/")
+        print(f"Web Demo URL          : http://127.0.0.1:{PORT}/web-demo/")
         print(f"Userscript install URL: http://127.0.0.1:{PORT}/userscript/slop-filter.user.js")
+        print(f"Local manifest URL    : http://127.0.0.1:{PORT}/dist/release/manifest.json")
         print("Press Ctrl+C to stop.")
         httpd.serve_forever()
 

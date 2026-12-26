@@ -1,0 +1,56 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Verify JS syntax and Rust tests
+        run: |
+          node --check userscript/slop-filter.user.js
+          cd rust-wasm && cargo test
+      - name: Build WASM & release bundle
+        env:
+          REL_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          VER="${REL_TAG#v}"
+          python scripts/build_release.py --version "$VER"
+      - name: Publish GitHub Release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REL_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$REL_TAG" >/dev/null 2>&1; then
+            if [ -f dist/release/model.sfm.gz ]; then
+              gh release upload "$REL_TAG" dist/release/* --clobber
+            else
+              gh release upload "$REL_TAG" dist/release/slop-filter.user.js dist/release/slop_filter_wasm.wasm.gz --clobber
+            fi
+          else
+            gh release create "$REL_TAG" dist/release/* \
+              --title "SlopFilter $REL_TAG" \
+              --notes "Attach trained \`model.sfm.gz\` and updated \`manifest.json\` via \`scripts/build_release.py\` + \`gh release upload $REL_TAG dist/release/* --clobber\`."
+          fi

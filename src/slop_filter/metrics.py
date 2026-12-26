@@ -1,164 +1,185 @@
-"""Evaluation metrics focused on anti-overfitting, low-FPR precision, and calibration."""
+"""Evaluation metrics for the orthogonal 8-dimension multi-label classifier."""
 
 from __future__ import annotations
 
-from typing import Dict, Iterable, List, Sequence, Tuple
+import json
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Sequence
 
 import numpy as np
-from scipy.optimize import minimize
-from sklearn.metrics import average_precision_score, brier_score_loss, roc_auc_score
+from sklearn.metrics import average_precision_score, roc_auc_score
+
+from .taxonomy import DIM_NAMES, NORMAL_DIM_INDICES, NOISE_DIM_INDICES, NUM_DIMS, compute_policy_score
 
 
-def fit_soft_platt_calibrator(
-    logits: Sequence[float],
-    y_cont: Sequence[float],
-    sample_weights: Sequence[float] | None = None,
-    scale_bounds: Tuple[float, float] = (0.35, 2.2),
-    bias_bounds: Tuple[float, float] = (-2.0, 2.0),
-) -> Tuple[float, float]:
-    """Fit bounded 2-parameter soft-BCE calibration (scale * z + bias) on ALL continuous labels.
-
-    Unlike binary LogisticRegression calibration:
-    - Keeps borderline samples (0.3~0.55) calibrated instead of pushing them to 0/1 extremes.
-    - Bounded scale prevents logit blowup on small validation splits.
-    """
-    z = np.asarray(logits, dtype=np.float64)
-    y = np.clip(np.asarray(y_cont, dtype=np.float64), 0.0, 1.0)
-    w = np.ones_like(y) if sample_weights is None else np.asarray(sample_weights, dtype=np.float64)
-    w = w / np.maximum(w.mean(), 1e-8)
-
-    def obj(params: np.ndarray) -> float:
-        a, b = params[0], params[1]
-        s = np.clip(a * z + b, -20.0, 20.0)
-        # Numerically stable soft BCE + gentle L2 anchor toward (1, 0)
-        loss = np.maximum(s, 0.0) - s * y + np.log1p(np.exp(-np.abs(s)))
-        reg = 0.003 * ((a - 1.0) ** 2 + 0.5 * (b ** 2))
-        return float(np.mean(w * loss) + reg)
-
-    res = minimize(
-        obj,
-        x0=np.array([1.0, 0.0], dtype=np.float64),
-        method="L-BFGS-B",
-        bounds=[scale_bounds, bias_bounds],
-    )
-    return float(res.x[0]), float(res.x[1])
+def sigmoid_np(x: np.ndarray) -> np.ndarray:
+    x_clip = np.clip(x, -40.0, 40.0)
+    return 1.0 / (1.0 + np.exp(-x_clip))
 
 
-def expected_calibration_error(y_true_bin: np.ndarray, y_prob: np.ndarray, n_bins: int = 10) -> float:
+def expected_calibration_error(y_true: np.ndarray, y_prob: np.ndarray, n_bins: int = 10) -> float:
+    if len(y_true) == 0:
+        return 0.0
     bins = np.linspace(0.0, 1.0, n_bins + 1)
     ece = 0.0
-    n = len(y_true_bin)
-    if n == 0:
-        return 0.0
     for i in range(n_bins):
         lo, hi = bins[i], bins[i + 1]
-        if i == n_bins - 1:
-            mask = (y_prob >= lo) & (y_prob <= hi)
-        else:
-            mask = (y_prob >= lo) & (y_prob < hi)
-        cnt = int(mask.sum())
-        if cnt == 0:
-            continue
-        acc = float(y_true_bin[mask].mean())
-        conf = float(y_prob[mask].mean())
-        ece += (cnt / n) * abs(acc - conf)
+        mask = (y_prob >= lo) & (y_prob < hi if i < n_bins - 1 else y_prob <= hi)
+        if np.any(mask):
+            ece += (np.sum(mask) / len(y_true)) * abs(float(np.mean(y_prob[mask]) - np.mean(y_true[mask])))
     return float(ece)
 
 
-def recall_at_max_fpr(y_true_bin: np.ndarray, y_prob: np.ndarray, max_fpr: float = 0.05) -> Tuple[float, float]:
-    """Find the lowest threshold achieving FPR <= max_fpr and return (recall, threshold)."""
-    neg_scores = y_prob[y_true_bin == 0]
-    pos_scores = y_prob[y_true_bin == 1]
-    if len(neg_scores) == 0 or len(pos_scores) == 0:
-        return 0.0, 0.5
-    # Threshold at (1 - max_fpr) quantile of negative scores
-    thr = float(np.quantile(neg_scores, 1.0 - max_fpr))
-    # Ensure strict <= max_fpr on ties
-    if (neg_scores >= thr).mean() > max_fpr:
-        thr = float(np.nextafter(thr, 1.0))
-    recall = float((pos_scores >= thr).mean())
-    return recall, thr
+def evaluate_multilabel(
+    probs: np.ndarray,
+    targets: np.ndarray,
+    pos_threshold: float = 0.5,
+) -> Dict[str, object]:
+    """Compute per-dimension and macro metrics; `targets` may be soft probs in [0, 1]."""
+    assert probs.shape == targets.shape and probs.shape[1] == NUM_DIMS
+    per_dim: Dict[str, Dict[str, Optional[float]]] = {}
+    pr_all: List[float] = []
+    pr_noise: List[float] = []
+    pr_normal: List[float] = []
 
-
-def evaluate_dimension(
-    y_true_cont: Sequence[float],
-    y_prob: Sequence[float],
-    pos_threshold: float = 0.55,
-    neg_threshold: float = 0.25,
-) -> Dict[str, float]:
-    """Evaluate one continuous dimension (ignoring borderline middle band for binary AUC)."""
-    yt = np.asarray(y_true_cont, dtype=np.float64)
-    yp = np.clip(np.asarray(y_prob, dtype=np.float64), 0.0, 1.0)
-
-    mae = float(np.mean(np.abs(yt - yp)))
-    rmse = float(np.sqrt(np.mean((yt - yp) ** 2)))
-
-    # Binary metrics on clear positives (>= pos_threshold) vs clear negatives (<= neg_threshold)
-    clear_mask = (yt >= pos_threshold) | (yt <= neg_threshold)
-    y_bin = (yt[clear_mask] >= pos_threshold).astype(np.int32)
-    p_clear = yp[clear_mask]
-
-    if len(np.unique(y_bin)) < 2:
-        return {
-            "mae": mae,
-            "rmse": rmse,
-            "pr_auc": 0.0,
-            "roc_auc": 0.0,
-            "brier": float(np.mean((yt - yp) ** 2)),
-            "ece": 0.0,
-            "recall_at_5pct_fpr": 0.0,
-            "thr_at_5pct_fpr": 0.5,
-            "fpr_at_0_5": float((yp[yt <= neg_threshold] >= 0.5).mean()) if (yt <= neg_threshold).any() else 0.0,
-            "precision_at_0_5": 0.0,
-            "recall_at_0_5": 0.0,
+    for d, name in enumerate(DIM_NAMES):
+        p = np.clip(probs[:, d].astype(np.float64), 0.0, 1.0)
+        y_soft = np.clip(targets[:, d].astype(np.float64), 0.0, 1.0)
+        y_bin = (y_soft >= pos_threshold).astype(np.int32)
+        brier = float(np.mean((p - y_soft) ** 2))
+        ece = expected_calibration_error(y_bin.astype(np.float64), p)
+        n_pos = int(np.sum(y_bin))
+        n_neg = int(len(y_bin) - n_pos)
+        if n_pos > 0 and n_neg > 0:
+            pr = float(average_precision_score(y_bin, p))
+            roc = float(roc_auc_score(y_bin, p))
+            pr_all.append(pr)
+            if d in NOISE_DIM_INDICES:
+                pr_noise.append(pr)
+            else:
+                pr_normal.append(pr)
+        else:
+            pr = None
+            roc = None
+        per_dim[name] = {
+            "n_pos": float(n_pos),
+            "pr_auc": None if pr is None else round(pr, 4),
+            "roc_auc": None if roc is None else round(roc, 4),
+            "brier": round(brier, 4),
+            "ece": round(ece, 4),
         }
 
-    pr_auc = float(average_precision_score(y_bin, p_clear))
-    roc_auc = float(roc_auc_score(y_bin, p_clear))
-    brier = float(brier_score_loss(y_bin, p_clear))
-    ece = expected_calibration_error(y_bin, p_clear)
-    rec5, thr5 = recall_at_max_fpr(y_bin, p_clear, max_fpr=0.05)
-
-    pred_pos = p_clear >= 0.5
-    tp = int(((pred_pos) & (y_bin == 1)).sum())
-    fp = int(((pred_pos) & (y_bin == 0)).sum())
-    fn = int(((~pred_pos) & (y_bin == 1)).sum())
-    tn = int(((~pred_pos) & (y_bin == 0)).sum())
-
-    precision_05 = tp / max(tp + fp, 1)
-    recall_05 = tp / max(tp + fn, 1)
-    fpr_05 = fp / max(fp + tn, 1)
-
     return {
-        "mae": round(mae, 4),
-        "rmse": round(rmse, 4),
-        "pr_auc": round(pr_auc, 4),
-        "roc_auc": round(roc_auc, 4),
-        "brier": round(brier, 4),
-        "ece": round(ece, 4),
-        "recall_at_5pct_fpr": round(rec5, 4),
-        "thr_at_5pct_fpr": round(thr5, 4),
-        "precision_at_0_5": round(precision_05, 4),
-        "recall_at_0_5": round(recall_05, 4),
-        "fpr_at_0_5": round(fpr_05, 4),
+        "n_samples": int(len(probs)),
+        "macro_pr_auc_all8": round(float(np.mean(pr_all)), 4) if pr_all else None,
+        "macro_pr_auc_noise4": round(float(np.mean(pr_noise)), 4) if pr_noise else None,
+        "macro_pr_auc_normal4": round(float(np.mean(pr_normal)), 4) if pr_normal else None,
+        "per_dim": per_dim,
     }
 
 
-def evaluate_hard_negatives(
-    pred_a: Sequence[float],
-    pred_b: Sequence[float],
-    pred_comb: Sequence[float],
+def evaluate_blind_gold(
+    score_fn: Callable[[str], Sequence[float]],
+    benchmark_path: Path,
     threshold: float = 0.5,
-) -> Dict[str, float]:
-    """Compute False Positive Rate on pure hard negatives (lower is strictly better)."""
-    pa = np.asarray(pred_a, dtype=np.float64)
-    pb = np.asarray(pred_b, dtype=np.float64)
-    pc = np.asarray(pred_comb, dtype=np.float64)
+) -> Dict[str, object]:
+    """Evaluate against `benchmarks/blind_gold.json` plus format-invariance perturbations."""
+    items = json.loads(benchmark_path.read_text(encoding="utf-8"))
+    noise_hit = 0
+    noise_total = 0
+    normal_fp = 0
+    normal_total = 0
+    max_period_delta = 0.0
+    max_nl_delta = 0.0
+    details: List[Dict[str, object]] = []
+
+    for item in items:
+        text = str(item["text"])
+        probs = [float(v) for v in score_fn(text)]
+        policy = compute_policy_score(probs)
+        grp = str(item["expected_group"])
+        ok = (policy >= threshold) if grp == "noise" else (policy < threshold)
+        if grp == "noise":
+            noise_total += 1
+            if ok:
+                noise_hit += 1
+        else:
+            normal_total += 1
+            if not ok:
+                normal_fp += 1
+
+        # Shift/format invariance checks
+        alt_period = text + ("" if text.endswith(("。", ".")) else "。")
+        probs_p = [float(v) for v in score_fn(alt_period)]
+        d_period = max(abs(a - b) for a, b in zip(probs, probs_p))
+        max_period_delta = max(max_period_delta, d_period)
+
+        alt_nl = text.replace("。", "。\n", 1) if "。" in text else text + "\n"
+        probs_nl = [float(v) for v in score_fn(alt_nl)]
+        d_nl = max(abs(a - b) for a, b in zip(probs, probs_nl))
+        max_nl_delta = max(max_nl_delta, d_nl)
+
+        details.append(
+            {
+                "name": item["name"],
+                "expected_group": grp,
+                "policy_score": round(policy, 4),
+                "ok": ok,
+                "scores": {DIM_NAMES[i]: round(probs[i], 4) for i in range(NUM_DIMS)},
+            }
+        )
+
     return {
-        "count": int(len(pc)),
-        "fpr_dim_a": round(float((pa >= threshold).mean()), 4),
-        "fpr_dim_b": round(float((pb >= threshold).mean()), 4),
-        "fpr_combined": round(float((pc >= threshold).mean()), 4),
-        "mean_combined_score": round(float(pc.mean()), 4),
-        "p95_combined_score": round(float(np.quantile(pc, 0.95)), 4),
+        "threshold": threshold,
+        "noise_caught": f"{noise_hit}/{noise_total}",
+        "normal_false_positives": f"{normal_fp}/{normal_total}",
+        "max_period_delta": round(max_period_delta, 5),
+        "max_newline_delta": round(max_nl_delta, 5),
+        "cases": details,
+    }
+
+
+def evaluate_adversarial_unseen(
+    score_fn: Callable[[str], Sequence[float]],
+    adv_path: Path,
+    threshold: float = 0.5,
+) -> Dict[str, object]:
+    """Evaluate against disjoint `benchmarks/adversarial_unseen.json` (hard neg/pos + minimal pairs)."""
+    adv = json.loads(adv_path.read_text(encoding="utf-8"))
+    hn_fp = 0
+    hn_cases: List[Dict[str, object]] = []
+    for it in adv.get("hard_negatives", []):
+        p = [float(v) for v in score_fn(str(it["text"]))]
+        pol = compute_policy_score(p)
+        if pol >= threshold:
+            hn_fp += 1
+        hn_cases.append({"name": it["name"], "policy": round(pol, 4)})
+
+    hp_hit = 0
+    hp_cases: List[Dict[str, object]] = []
+    for it in adv.get("hard_positives", []):
+        p = [float(v) for v in score_fn(str(it["text"]))]
+        pol = compute_policy_score(p)
+        if pol >= threshold:
+            hp_hit += 1
+        hp_cases.append({"name": it["name"], "policy": round(pol, 4)})
+
+    mp_pass = 0
+    mp_cases: List[Dict[str, object]] = []
+    for mp in adv.get("minimal_pairs", []):
+        pc = compute_policy_score([float(v) for v in score_fn(str(mp["clean_text"]))])
+        pn = compute_policy_score([float(v) for v in score_fn(str(mp["noise_text"]))])
+        ok = pc < 0.45 and pn >= 0.55 and (pn - pc) >= 0.35
+        if ok:
+            mp_pass += 1
+        mp_cases.append({"name": mp["name"], "clean": round(pc, 4), "noise": round(pn, 4), "ok": ok})
+
+    return {
+        "threshold": threshold,
+        "hard_neg_fp": f"{hn_fp}/{len(adv.get('hard_negatives', []))}",
+        "hard_pos_caught": f"{hp_hit}/{len(adv.get('hard_positives', []))}",
+        "minimal_pairs_passed": f"{mp_pass}/{len(adv.get('minimal_pairs', []))}",
+        "hard_neg_misses": [c for c in hn_cases if float(c["policy"]) >= threshold],
+        "hard_pos_misses": [c for c in hp_cases if float(c["policy"]) < threshold],
+        "minimal_pair_details": mp_cases,
     }

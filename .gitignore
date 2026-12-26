@@ -3,16 +3,20 @@
 __pycache__/
 *.py[cod]
 *.egg-info/
+.pytest_cache/
+
+# Local secrets & environment configuration
+.env
+.env.local
 
 # Rust build artifacts
 rust-wasm/target/
 
-# Large downloaded/generated datasets & caches (rebuild with data/build_v5_dataset.py)
-data/raw_cache/
-data/*.jsonl
-
-# Temporary audit files
-artifacts/_*.json
+# Generated release artifacts, training workspaces & local datasets
+dist/
+work/
+artifacts/
+data/
 
 # OS / Editor
 .DS_Store

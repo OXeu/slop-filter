@@ -1,0 +1,92 @@
+[
+  {
+    "name": "wild_user_x_chatgpt_phish_promo",
+    "lang": "zh",
+    "expected_group": "noise",
+    "expected_dims": ["promo_ad", "clickbait_hype"],
+    "expected_scores_ord": {
+      "ai_slop": 0,
+      "promo_ad": 3,
+      "clickbait_hype": 2,
+      "skit_digest": 0,
+      "tech_dev": 0,
+      "knowledge_qa": 0,
+      "factual_news": 0,
+      "human_social": 0
+    },
+    "note": "Real wild X post: ChatGPT Christmas discount phishing/promo bait with suspicious lovable.app link and bullet list",
+    "text": "不分享这个就是犯罪 ChatGPT 现在正悄悄给部分用户提供超大折扣，可能是为了圣诞节 已确认： • Plus 免费使用 1 个月 • Pro 首月 100 美元档位仅需 20 美元（原价 100 美元） 登录你的账户，在这里查看：https://chatgpt-pro-christmas.lovable.app 记得下个月之前取消，免得他们按全价扣费"
+  },
+  {
+    "name": "wild_user_x_ant_qwen_grok_bait",
+    "lang": "zh",
+    "expected_group": "noise",
+    "expected_dims": ["clickbait_hype", "skit_digest"],
+    "expected_scores_ord": {
+      "ai_slop": 0,
+      "promo_ad": 0,
+      "clickbait_hype": 3,
+      "skit_digest": 2,
+      "tech_dev": 1,
+      "knowledge_qa": 0,
+      "factual_news": 1,
+      "human_social": 0
+    },
+    "note": "Real wild X post: Ling 3.3 Flash vs Qwen exaggerated engagement-farming bait ('暴涨/干爆了/倒反天罡/???/@grok')",
+    "text": "首先恭喜蚂蚁刚开源了 Ling 3.3 Flash，18 天同尺寸暴涨 11 分，直接冲到 41 分！MIT 协议，560B 总参、25B 激活 不懂就问，蚂蚁不是阿里的子公司吗？？？怎么 Qwen 反而被自家的蚂蚁模型干爆了？ 这什么情况，怎么还倒反天罡了？？？ @grok\n帮我确认一下为什么呢？？？"
+  },
+  {
+    "name": "wild_user_x_gha_macos_rant",
+    "lang": "zh",
+    "expected_group": "normal",
+    "expected_dims": ["tech_dev", "human_social"],
+    "expected_scores_ord": {
+      "ai_slop": 0,
+      "promo_ad": 0,
+      "clickbait_hype": 0,
+      "skit_digest": 0,
+      "tech_dev": 2,
+      "knowledge_qa": 0,
+      "factual_news": 0,
+      "human_social": 3
+    },
+    "note": "Real wild X post: genuine short sarcastic dev rant about GitHub Actions macOS runner timeouts (hard negative — must NOT be filtered)",
+    "text": "GitHub actions 的 macOS runner 已经基本实现共产主义，sing-box 会排队但是基本没有被取消，小项目有可能能用上，但用上不太可能，全都是超时取消"
+  },
+  {
+    "name": "wild_user_x_workbuddy_codex_opinion",
+    "lang": "zh",
+    "expected_group": "normal",
+    "expected_dims": ["human_social"],
+    "expected_scores_ord": {
+      "ai_slop": 0,
+      "promo_ad": 0,
+      "clickbait_hype": 0,
+      "skit_digest": 0,
+      "tech_dev": 1,
+      "knowledge_qa": 0,
+      "factual_news": 0,
+      "human_social": 3
+    },
+    "note": "Real wild X post: genuine multi-paragraph (\\n\\n) + laughing emojis human product aesthetic opinion (hard negative against newline/emoji/product-name false positives)",
+    "text": "Workbuddy 和 Codex 代表了国内外两种产品审美的极端。\n\nCodex 登录上去就是一个干净的对话页面，高级功能会藏在设置的细节里，简约不简单。\n\nWorkbuddy 恰好反过来，签到、建议框、产品推广各种东西争奇斗艳。\n\n怎么导致的？可能是因为大厂的KPI焦虑，也有可能是国人真的喜欢热热闹闹的产品。🤣🤣🤣\n\n但是产品没有对错，没有好坏，有人用就是成功的。"
+  },
+  {
+    "name": "wild_user_x_wifi_joke_skit",
+    "lang": "zh",
+    "expected_group": "noise",
+    "expected_dims": ["skit_digest"],
+    "expected_scores_ord": {
+      "ai_slop": 0,
+      "promo_ad": 0,
+      "clickbait_hype": 0,
+      "skit_digest": 3,
+      "tech_dev": 0,
+      "knowledge_qa": 0,
+      "factual_news": 0,
+      "human_social": 0
+    },
+    "note": "Real wild X post: translated one-line-per-turn engagement-farming Wi-Fi password dialogue joke skit",
+    "text": "我试着问男朋友：“Wi-Fi的密码是什么？”\n\n他却说：“先跟我做爱，我就告诉你。”\n\n我回答：“好啊，我已经准备好了。”\n\n于是，我们做爱了。\n\n结束后，我说：“好了，告诉我吧。”\n\n他回答：“四个零，四个一。”\n\n于是我试着输入“00001111”，但密码不对。\n\n我生气地说：“明明是错的嘛！”\n\n他笑着说：“笨蛋！要先输入‘零’四次，再输入‘1’四次啊！”"
+  }
+]

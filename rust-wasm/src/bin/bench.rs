@@ -1,104 +1,90 @@
-//! Native Rust CPU benchmark & numerical parity runner against Python int8 golden vectors.
+//! Native Rust parity & latency benchmark against `dist/model.sfm` and `dist/parity_cases.tsv`.
 
 use std::env;
 use std::fs;
 use std::time::Instant;
 
-use slop_filter_wasm::model::TinyTransformerModel;
+use slop_filter_wasm::model::StudentModel;
+
+fn unescape_tsv(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    if args.len() < 3 {
-        eprintln!("Usage: bench <path-to-sfm> <path-to-tsv> [iters=200]");
-        std::process::exit(1);
-    }
-    let sfm_path = &args[1];
-    let tsv_path = &args[2];
-    let iters: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(200);
+    let sfm_path = args.get(1).map(String::as_str).unwrap_or("../dist/model.sfm");
+    let tsv_path = args.get(2).map(String::as_str).unwrap_or("../dist/parity_cases.tsv");
 
-    let sfm_bytes = fs::read(sfm_path).expect("failed to read .sfm file");
-    let t_init = Instant::now();
-    let model = TinyTransformerModel::from_sfm_bytes(&sfm_bytes).expect("failed to parse .sfm");
-    let init_ms = t_init.elapsed().as_secs_f64() * 1000.0;
+    let sfm_bytes = fs::read(sfm_path).expect("failed to read .sfm model");
+    let model = StudentModel::from_sfm_bytes(&sfm_bytes).expect("failed to parse SFM");
+    let tsv = fs::read_to_string(tsv_path).expect("failed to read parity_cases.tsv");
 
-    println!(
-        "Loaded SFM ({} bytes = {:.2} KB) in {:.3} ms | B={} E={} D={} L={} H={} FF={}",
-        sfm_bytes.len(),
-        sfm_bytes.len() as f64 / 1024.0,
-        init_ms,
-        model.hash_buckets,
-        model.embed_dim,
-        model.d_model,
-        model.n_layers,
-        model.n_heads,
-        model.d_ff
-    );
-
-    let content = fs::read_to_string(tsv_path).expect("failed to read parity TSV");
-    let mut cases: Vec<(String, String, [f32; 3])> = Vec::new();
-    for line in content.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let parts: Vec<&str> = line.split('\t').collect();
-        if parts.len() != 5 {
-            continue;
-        }
-        let name = parts[0].to_string();
-        let exp_a: f32 = parts[1].parse().unwrap();
-        let exp_b: f32 = parts[2].parse().unwrap();
-        let exp_c: f32 = parts[3].parse().unwrap();
-        // Unescape \n and \t
-        let text = parts[4].replace("\\n", "\n").replace("\\t", "\t");
-        cases.push((name, text, [exp_a, exp_b, exp_c]));
-    }
-
-    // 1. Parity check
     let mut max_diff = 0.0f32;
-    for (name, text, exp) in &cases {
-        let (a, b, c, tlen) = model.score_text(text);
-        let da = (a - exp[0]).abs();
-        let db = (b - exp[1]).abs();
-        let dc = (c - exp[2]).abs();
-        let dmax = da.max(db).max(dc);
-        if dmax > max_diff {
-            max_diff = dmax;
-        }
-        println!(
-            "  PARITY {:28} | tok={:3} | rust=({:.5},{:.5},{:.5}) py=({:.5},{:.5},{:.5}) | diff={:.2e}",
-            name, tlen, a, b, c, exp[0], exp[1], exp[2], dmax
-        );
-    }
-    println!("MAX PARITY ABS DIFF (Rust Native vs Python INT8): {:.3e}", max_diff);
+    let mut total_ms = 0.0f64;
+    let mut count = 0usize;
 
-    // 2. Warmup + Latency Benchmark
-    for (_, text, _) in &cases {
-        let _ = model.score_text(text);
-    }
-    let mut latencies_ms: Vec<f64> = Vec::with_capacity(iters * cases.len());
-    let total_t0 = Instant::now();
-    for _ in 0..iters {
-        for (_, text, _) in &cases {
-            let t0 = Instant::now();
-            let _ = model.score_text(text);
-            latencies_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    for line in tsv.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.splitn(4, '\t').collect();
+        assert_eq!(parts.len(), 4, "malformed TSV line");
+        let name = parts[0];
+        let exp_tok: usize = parts[1].parse().expect("invalid token count");
+        let exp_scores: Vec<f32> = parts[2]
+            .split(',')
+            .map(|v| v.parse::<f32>().expect("invalid score float"))
+            .collect();
+        let text = unescape_tsv(parts[3]);
+
+        let t0 = Instant::now();
+        let (scores, tok_len) = model.score_text(&text);
+        total_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        count += 1;
+
+        assert_eq!(
+            tok_len, exp_tok,
+            "token count mismatch on {name}: rust={tok_len} py={exp_tok}"
+        );
+        assert_eq!(scores.len(), exp_scores.len(), "dim count mismatch");
+        let mut case_max = 0.0f32;
+        for (a, b) in scores.iter().zip(exp_scores.iter()) {
+            let d = (a - b).abs();
+            if d > case_max {
+                case_max = d;
+            }
+        }
+        if case_max > max_diff {
+            max_diff = case_max;
+        }
+        if case_max > 1e-4 {
+            eprintln!("PARITY FAIL on {name}: max_diff={case_max:.6e}");
+            std::process::exit(1);
         }
     }
-    let total_ms = total_t0.elapsed().as_secs_f64() * 1000.0;
-    latencies_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let n = latencies_ms.len();
-    let mean_ms = total_ms / (n as f64);
-    let p50 = latencies_ms[n / 2];
-    let p95 = latencies_ms[(n * 95) / 100];
-    let p99 = latencies_ms[(n * 99) / 100];
 
     println!(
-        "NATIVE RUST CPU LATENCY ({} runs across {} diverse posts): mean={:.3} ms | p50={:.3} ms | p95={:.3} ms | p99={:.3} ms",
-        n,
-        cases.len(),
-        mean_ms,
-        p50,
-        p95,
-        p99
+        "Rust native parity PASS: {count} cases | max_abs_diff={max_diff:.3e} | mean={:.2}ms",
+        total_ms / count.max(1) as f64
     );
 }

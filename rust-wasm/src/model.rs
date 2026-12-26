@@ -1,9 +1,13 @@
-//! Ultra-fast zero-dependency Rust/WASM inference engine for SFM v3 shift-invariant Tiny Transformer.
+//! Zero-dependency Rust/WASM SIMD128 inference engine for SFM v2
+//! (Pruned Unigram Viterbi + 6L Post-LN BERT + tanh-GELU + mean pool + 96-tok sliding windows).
 
-use crate::tokenizer::{
-    combine_scores, encode_tokens_head_tail, extract_compact_style_features, tokenize,
-    BIGRAM_WEIGHT, NUM_STYLE_FEATURES,
-};
+use crate::tokenizer::{get_short_windows, PrunedUnigramVocab};
+
+const MAGIC: &[u8; 4] = b"SFM0";
+const FORMAT_VERSION: u32 = 2;
+const HEADER_SIZE: usize = 64;
+const FLAG_EV_GATE: u32 = 1 << 0;
+const LN_EPS: f32 = 1e-12;
 
 struct Cursor<'a> {
     data: &'a [u8],
@@ -52,513 +56,445 @@ impl<'a> Cursor<'a> {
         Ok(out)
     }
 
-    fn read_q_col_dequant(&mut self, rows: usize, cols: usize) -> Result<Vec<f32>, &'static str> {
-        let scales = self.read_f32_vec(cols)?;
+    fn read_q_row_raw(&mut self, rows: usize, cols: usize) -> Result<(Vec<f32>, Vec<i8>), &'static str> {
+        let scales = self.read_f32_vec(rows)?;
         let raw = self.read_bytes(rows * cols)?;
-        let mut out = Vec::with_capacity(rows * cols);
-        for r in 0..rows {
-            let base = r * cols;
-            for c in 0..cols {
-                out.push((raw[base + c] as i8 as f32) * scales[c]);
-            }
-        }
-        Ok(out)
+        let q = raw.iter().map(|&b| b as i8).collect();
+        Ok((scales, q))
     }
 }
 
-pub struct TransformerBlockWeights {
-    ln1_w: Vec<f32>,
-    ln1_b: Vec<f32>,
-    qkv_w: Vec<f32>, // [3*D, D]
-    qkv_b: Vec<f32>, // [3*D]
-    out_w: Vec<f32>, // [D, D]
-    out_b: Vec<f32>, // [D]
-    ln2_w: Vec<f32>,
-    ln2_b: Vec<f32>,
-    ff1_w: Vec<f32>, // [D_ff, D]
-    ff1_b: Vec<f32>, // [D_ff]
-    ff2_w: Vec<f32>, // [D, D_ff]
-    ff2_b: Vec<f32>, // [D]
+#[inline]
+fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::*;
+        let n = a.len();
+        let mut acc = f32x4_splat(0.0);
+        let mut i = 0usize;
+        while i + 4 <= n {
+            let va = unsafe { v128_load(a.as_ptr().add(i) as *const v128) };
+            let vb = unsafe { v128_load(b.as_ptr().add(i) as *const v128) };
+            acc = f32x4_add(acc, f32x4_mul(va, vb));
+            i += 4;
+        }
+        let mut sum = f32x4_extract_lane::<0>(acc)
+            + f32x4_extract_lane::<1>(acc)
+            + f32x4_extract_lane::<2>(acc)
+            + f32x4_extract_lane::<3>(acc);
+        while i < n {
+            sum += a[i] * b[i];
+            i += 1;
+        }
+        sum
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let mut s0 = 0.0f32;
+        let mut s1 = 0.0f32;
+        let mut s2 = 0.0f32;
+        let mut s3 = 0.0f32;
+        let n = a.len();
+        let mut i = 0usize;
+        while i + 4 <= n {
+            s0 += a[i] * b[i];
+            s1 += a[i + 1] * b[i + 1];
+            s2 += a[i + 2] * b[i + 2];
+            s3 += a[i + 3] * b[i + 3];
+            i += 4;
+        }
+        let mut sum = (s0 + s1) + (s2 + s3);
+        while i < n {
+            sum += a[i] * b[i];
+            i += 1;
+        }
+        sum
+    }
 }
 
-pub struct TinyTransformerModel {
-    pub hash_buckets: usize,
-    pub embed_dim: usize,
+#[inline]
+fn gelu_tanh(x: f32) -> f32 {
+    const SQRT_2_OVER_PI: f32 = 0.797_884_56;
+    0.5 * x * (1.0 + (SQRT_2_OVER_PI * (x + 0.044_715 * x * x * x)).tanh())
+}
+
+#[inline]
+fn sigmoid(x: f32) -> f32 {
+    let xc = x.clamp(-40.0, 40.0);
+    1.0 / (1.0 + (-xc).exp())
+}
+
+fn layer_norm_inplace(x: &mut [f32], w: &[f32], b: &[f32]) {
+    let d = x.len();
+    let mut sum = 0.0f32;
+    for &v in x.iter() {
+        sum += v;
+    }
+    let mean = sum / d as f32;
+    let mut var = 0.0f32;
+    for &v in x.iter() {
+        let diff = v - mean;
+        var += diff * diff;
+    }
+    let inv = 1.0 / (var / d as f32 + LN_EPS).sqrt();
+    for i in 0..d {
+        x[i] = (x[i] - mean) * inv * w[i] + b[i];
+    }
+}
+
+fn linear(inp: &[f32], w: &[f32], b: &[f32], out: &mut [f32]) {
+    let k = inp.len();
+    let m = out.len();
+    let mut r = 0usize;
+    while r + 4 <= m {
+        let w0 = &w[r * k..(r + 1) * k];
+        let w1 = &w[(r + 1) * k..(r + 2) * k];
+        let w2 = &w[(r + 2) * k..(r + 3) * k];
+        let w3 = &w[(r + 3) * k..(r + 4) * k];
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            use core::arch::wasm32::*;
+            let mut a0 = f32x4_splat(0.0);
+            let mut a1 = f32x4_splat(0.0);
+            let mut a2 = f32x4_splat(0.0);
+            let mut a3 = f32x4_splat(0.0);
+            let mut i = 0usize;
+            while i + 4 <= k {
+                let vx = unsafe { v128_load(inp.as_ptr().add(i) as *const v128) };
+                a0 = f32x4_add(a0, f32x4_mul(vx, unsafe { v128_load(w0.as_ptr().add(i) as *const v128) }));
+                a1 = f32x4_add(a1, f32x4_mul(vx, unsafe { v128_load(w1.as_ptr().add(i) as *const v128) }));
+                a2 = f32x4_add(a2, f32x4_mul(vx, unsafe { v128_load(w2.as_ptr().add(i) as *const v128) }));
+                a3 = f32x4_add(a3, f32x4_mul(vx, unsafe { v128_load(w3.as_ptr().add(i) as *const v128) }));
+                i += 4;
+            }
+            let mut s0 = f32x4_extract_lane::<0>(a0) + f32x4_extract_lane::<1>(a0) + f32x4_extract_lane::<2>(a0) + f32x4_extract_lane::<3>(a0);
+            let mut s1 = f32x4_extract_lane::<0>(a1) + f32x4_extract_lane::<1>(a1) + f32x4_extract_lane::<2>(a1) + f32x4_extract_lane::<3>(a1);
+            let mut s2 = f32x4_extract_lane::<0>(a2) + f32x4_extract_lane::<1>(a2) + f32x4_extract_lane::<2>(a2) + f32x4_extract_lane::<3>(a2);
+            let mut s3 = f32x4_extract_lane::<0>(a3) + f32x4_extract_lane::<1>(a3) + f32x4_extract_lane::<2>(a3) + f32x4_extract_lane::<3>(a3);
+            while i < k {
+                let x = inp[i];
+                s0 += x * w0[i];
+                s1 += x * w1[i];
+                s2 += x * w2[i];
+                s3 += x * w3[i];
+                i += 1;
+            }
+            out[r] = s0 + b[r];
+            out[r + 1] = s1 + b[r + 1];
+            out[r + 2] = s2 + b[r + 2];
+            out[r + 3] = s3 + b[r + 3];
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            out[r] = dot_f32(inp, w0) + b[r];
+            out[r + 1] = dot_f32(inp, w1) + b[r + 1];
+            out[r + 2] = dot_f32(inp, w2) + b[r + 2];
+            out[r + 3] = dot_f32(inp, w3) + b[r + 3];
+        }
+        r += 4;
+    }
+    while r < m {
+        let row = &w[r * k..(r + 1) * k];
+        out[r] = dot_f32(inp, row) + b[r];
+        r += 1;
+    }
+}
+
+struct BertBlockWeights {
+    qkv_w: Vec<f32>,
+    qkv_b: Vec<f32>,
+    out_w: Vec<f32>,
+    out_b: Vec<f32>,
+    ln1_w: Vec<f32>,
+    ln1_b: Vec<f32>,
+    ff1_w: Vec<f32>,
+    ff1_b: Vec<f32>,
+    ff2_w: Vec<f32>,
+    ff2_b: Vec<f32>,
+    ln2_w: Vec<f32>,
+    ln2_b: Vec<f32>,
+}
+
+pub struct StudentModel {
+    pub vocab_size: usize,
     pub d_model: usize,
     pub n_layers: usize,
     pub n_heads: usize,
     pub d_ff: usize,
-    pub max_tokens: usize,
     pub max_seq_len: usize,
-    pub style_dim: usize,
-    pub head_hidden: usize,
+    pub window_size: usize,
+    pub window_stride: usize,
+    pub max_windows: usize,
+    pub num_dims: usize,
+    pub use_ev_gate: bool,
 
-    style_mean: Vec<f32>,
-    style_std: Vec<f32>,
-    cal_scale: [f32; 2],
-    cal_bias: [f32; 2],
-
-    emb1: Vec<f32>,       // [B, E]
-    emb2: Vec<f32>,       // [B, E]
-    emb_proj_w: Vec<f32>, // [D, E]
-    emb_proj_b: Vec<f32>, // [D]
-    dw_w: Vec<f32>,       // [D, 3]
-    dw_b: Vec<f32>,       // [D]
-    pw_w: Vec<f32>,       // [D, D]
-    pw_b: Vec<f32>,       // [D]
-
-    blocks: Vec<TransformerBlockWeights>,
-    ln_final_w: Vec<f32>,
-    ln_final_b: Vec<f32>,
-    pool_w: Vec<f32>, // [2, D]
-    pool_b: [f32; 2],
-    head1_w: Vec<f32>, // [head_hidden, 3*D + style_dim]
-    head1_b: Vec<f32>, // [head_hidden]
-    head2_w: Vec<f32>, // [2, head_hidden]
-    head2_b: [f32; 2],
+    vocab: PrunedUnigramVocab,
+    cal_scale: Vec<f32>,
+    cal_bias: Vec<f32>,
+    pos_emb: Vec<f32>,
+    emb_ln_w: Vec<f32>,
+    emb_ln_b: Vec<f32>,
+    word_emb_scales: Vec<f32>,
+    word_emb_q: Vec<i8>,
+    blocks: Vec<BertBlockWeights>,
+    head_ln_w: Vec<f32>,
+    head_ln_b: Vec<f32>,
+    head_fc_w: Vec<f32>,
+    head_fc_b: Vec<f32>,
 }
 
-#[inline(always)]
-fn gelu_tanh(x: f32) -> f32 {
-    const SQRT_2_OVER_PI: f32 = 0.7978845608028654;
-    let c = SQRT_2_OVER_PI * (x + 0.044715 * x * x * x);
-    0.5 * x * (1.0 + c.tanh())
-}
-
-#[inline(always)]
-fn sigmoid(x: f32) -> f32 {
-    let clamped = x.clamp(-20.0, 20.0);
-    1.0 / (1.0 + (-clamped).exp())
-}
-
-#[inline(always)]
-fn dot(a: &[f32], b: &[f32]) -> f32 {
-    let n = a.len();
-    let chunks = n / 4;
-    let mut s0 = 0.0f32;
-    let mut s1 = 0.0f32;
-    let mut s2 = 0.0f32;
-    let mut s3 = 0.0f32;
-    let mut idx = 0;
-    for _ in 0..chunks {
-        s0 += a[idx] * b[idx];
-        s1 += a[idx + 1] * b[idx + 1];
-        s2 += a[idx + 2] * b[idx + 2];
-        s3 += a[idx + 3] * b[idx + 3];
-        idx += 4;
-    }
-    let mut sum = (s0 + s1) + (s2 + s3);
-    while idx < n {
-        sum += a[idx] * b[idx];
-        idx += 1;
-    }
-    sum
-}
-
-fn layer_norm_rows(x: &[f32], w: &[f32], b: &[f32], rows: usize, dim: usize, out: &mut [f32]) {
-    let inv_d = 1.0f32 / (dim as f32);
-    for r in 0..rows {
-        let row = &x[r * dim..(r + 1) * dim];
-        let dst = &mut out[r * dim..(r + 1) * dim];
-        let mut mean = 0.0f32;
-        for &v in row {
-            mean += v;
-        }
-        mean *= inv_d;
-        let mut var = 0.0f32;
-        for &v in row {
-            let diff = v - mean;
-            var += diff * diff;
-        }
-        let inv_std = 1.0f32 / (var * inv_d + 1e-5f32).sqrt();
-        for c in 0..dim {
-            dst[c] = (row[c] - mean) * inv_std * w[c] + b[c];
-        }
-    }
-}
-
-fn linear_rows(
-    x: &[f32],
-    w: &[f32],
-    b: &[f32],
-    rows: usize,
-    in_dim: usize,
-    out_dim: usize,
-    out: &mut [f32],
-) {
-    for r in 0..rows {
-        let xr = &x[r * in_dim..(r + 1) * in_dim];
-        let dst = &mut out[r * out_dim..(r + 1) * out_dim];
-        for o in 0..out_dim {
-            let wr = &w[o * in_dim..(o + 1) * in_dim];
-            dst[o] = b[o] + dot(xr, wr);
-        }
-    }
-}
-
-impl TinyTransformerModel {
+impl StudentModel {
     pub fn from_sfm_bytes(bytes: &[u8]) -> Result<Self, &'static str> {
+        if bytes.len() < HEADER_SIZE {
+            return Err("SFM buffer smaller than header");
+        }
         let mut cur = Cursor::new(bytes);
         let magic = cur.read_bytes(4)?;
-        if magic != b"SFM1" {
-            return Err("invalid SFM magic header");
+        if magic != MAGIC {
+            return Err("invalid SFM magic");
         }
         let version = cur.read_u32()?;
-        if version != 3 {
-            return Err("unsupported SFM version (expected v3 shift-invariant)");
+        if version != FORMAT_VERSION {
+            return Err("unsupported SFM format version");
         }
-        let hash_buckets = cur.read_u32()? as usize;
-        let embed_dim = cur.read_u32()? as usize;
+        let vocab_size = cur.read_u32()? as usize;
         let d_model = cur.read_u32()? as usize;
         let n_layers = cur.read_u32()? as usize;
         let n_heads = cur.read_u32()? as usize;
         let d_ff = cur.read_u32()? as usize;
-        let max_tokens = cur.read_u32()? as usize;
         let max_seq_len = cur.read_u32()? as usize;
-        let style_dim = cur.read_u32()? as usize;
-        let head_hidden = cur.read_u32()? as usize;
+        let window_size = cur.read_u32()? as usize;
+        let window_stride = cur.read_u32()? as usize;
+        let max_windows = cur.read_u32()? as usize;
+        let num_dims = cur.read_u32()? as usize;
+        let vocab_byte_len = cur.read_u32()? as usize;
+        let flags = cur.read_u32()?;
+        let _reserved0 = cur.read_u32()?;
+        let _reserved1 = cur.read_u32()?;
 
-        if style_dim != NUM_STYLE_FEATURES || d_model % n_heads != 0 {
-            return Err("incompatible model dimensions");
+        if n_heads == 0 || d_model % n_heads != 0 || window_size + 2 > max_seq_len {
+            return Err("invalid SFM model dimensions");
         }
 
-        let style_mean = cur.read_f32_vec(style_dim)?;
-        let style_std = cur.read_f32_vec(style_dim)?;
-        let cs = cur.read_f32_vec(2)?;
-        let cb = cur.read_f32_vec(2)?;
+        let vocab_blob = cur.read_bytes(vocab_byte_len)?;
+        let vocab = PrunedUnigramVocab::from_sfm_blob(vocab_blob, vocab_size)?;
 
-        let emb1 = cur.read_q_col_dequant(hash_buckets, embed_dim)?;
-        let emb2 = cur.read_q_col_dequant(hash_buckets, embed_dim)?;
-        let emb_proj_w = cur.read_q_row_dequant(d_model, embed_dim)?;
-        let emb_proj_b = cur.read_f32_vec(d_model)?;
-
-        let dw_w = cur.read_f32_vec(d_model * 3)?;
-        let dw_b = cur.read_f32_vec(d_model)?;
-        let pw_w = cur.read_q_row_dequant(d_model, d_model)?;
-        let pw_b = cur.read_f32_vec(d_model)?;
+        let cal_scale = cur.read_f32_vec(num_dims)?;
+        let cal_bias = cur.read_f32_vec(num_dims)?;
+        let pos_emb = cur.read_f32_vec(max_seq_len * d_model)?;
+        let emb_ln_w = cur.read_f32_vec(d_model)?;
+        let emb_ln_b = cur.read_f32_vec(d_model)?;
+        let (word_emb_scales, word_emb_q) = cur.read_q_row_raw(vocab_size, d_model)?;
 
         let mut blocks = Vec::with_capacity(n_layers);
         for _ in 0..n_layers {
-            let ln1_w = cur.read_f32_vec(d_model)?;
-            let ln1_b = cur.read_f32_vec(d_model)?;
-            let qkv_w = cur.read_q_row_dequant(3 * d_model, d_model)?;
-            let qkv_b = cur.read_f32_vec(3 * d_model)?;
-            let out_w = cur.read_q_row_dequant(d_model, d_model)?;
-            let out_b = cur.read_f32_vec(d_model)?;
-            let ln2_w = cur.read_f32_vec(d_model)?;
-            let ln2_b = cur.read_f32_vec(d_model)?;
-            let ff1_w = cur.read_q_row_dequant(d_ff, d_model)?;
-            let ff1_b = cur.read_f32_vec(d_ff)?;
-            let ff2_w = cur.read_q_row_dequant(d_model, d_ff)?;
-            let ff2_b = cur.read_f32_vec(d_model)?;
-            blocks.push(TransformerBlockWeights {
-                ln1_w,
-                ln1_b,
-                qkv_w,
-                qkv_b,
-                out_w,
-                out_b,
-                ln2_w,
-                ln2_b,
-                ff1_w,
-                ff1_b,
-                ff2_w,
-                ff2_b,
+            blocks.push(BertBlockWeights {
+                qkv_w: cur.read_q_row_dequant(3 * d_model, d_model)?,
+                qkv_b: cur.read_f32_vec(3 * d_model)?,
+                out_w: cur.read_q_row_dequant(d_model, d_model)?,
+                out_b: cur.read_f32_vec(d_model)?,
+                ln1_w: cur.read_f32_vec(d_model)?,
+                ln1_b: cur.read_f32_vec(d_model)?,
+                ff1_w: cur.read_q_row_dequant(d_ff, d_model)?,
+                ff1_b: cur.read_f32_vec(d_ff)?,
+                ff2_w: cur.read_q_row_dequant(d_model, d_ff)?,
+                ff2_b: cur.read_f32_vec(d_model)?,
+                ln2_w: cur.read_f32_vec(d_model)?,
+                ln2_b: cur.read_f32_vec(d_model)?,
             });
         }
 
-        let ln_final_w = cur.read_f32_vec(d_model)?;
-        let ln_final_b = cur.read_f32_vec(d_model)?;
-        let pool_w = cur.read_f32_vec(2 * d_model)?;
-        let pool_b_vec = cur.read_f32_vec(2)?;
-        let fused_dim = 3 * d_model + style_dim;
-        let head1_w = cur.read_q_row_dequant(head_hidden, fused_dim)?;
-        let head1_b = cur.read_f32_vec(head_hidden)?;
-        let head2_w = cur.read_f32_vec(2 * head_hidden)?;
-        let head2_b_vec = cur.read_f32_vec(2)?;
+        let head_ln_w = cur.read_f32_vec(d_model)?;
+        let head_ln_b = cur.read_f32_vec(d_model)?;
+        let head_fc_w = cur.read_f32_vec(num_dims * d_model)?;
+        let head_fc_b = cur.read_f32_vec(num_dims)?;
+
+        if cur.pos != bytes.len() {
+            return Err("trailing bytes in SFM binary");
+        }
 
         Ok(Self {
-            hash_buckets,
-            embed_dim,
+            vocab_size,
             d_model,
             n_layers,
             n_heads,
             d_ff,
-            max_tokens,
             max_seq_len,
-            style_dim,
-            head_hidden,
-            style_mean,
-            style_std,
-            cal_scale: [cs[0], cs[1]],
-            cal_bias: [cb[0], cb[1]],
-            emb1,
-            emb2,
-            emb_proj_w,
-            emb_proj_b,
-            dw_w,
-            dw_b,
-            pw_w,
-            pw_b,
+            window_size,
+            window_stride,
+            max_windows,
+            num_dims,
+            use_ev_gate: (flags & FLAG_EV_GATE) != 0,
+            vocab,
+            cal_scale,
+            cal_bias,
+            pos_emb,
+            emb_ln_w,
+            emb_ln_b,
+            word_emb_scales,
+            word_emb_q,
             blocks,
-            ln_final_w,
-            ln_final_b,
-            pool_w,
-            pool_b: [pool_b_vec[0], pool_b_vec[1]],
-            head1_w,
-            head1_b,
-            head2_w,
-            head2_b: [head2_b_vec[0], head2_b_vec[1]],
+            head_ln_w,
+            head_ln_b,
+            head_fc_w,
+            head_fc_b,
         })
     }
 
-    /// Score raw UTF-8 text and return (dim_a, dim_b, combined, token_count).
-    pub fn score_text(&self, text: &str) -> (f32, f32, f32, usize) {
-        let tokens = tokenize(text);
-        let style_feats = extract_compact_style_features(text, &tokens);
-        let enc = encode_tokens_head_tail(&tokens, self.max_tokens, self.hash_buckets);
-        let tok_len = enc.u_idx1.len();
-
-        let e_dim = self.embed_dim;
+    fn score_window(&self, ids: &[u32]) -> Vec<f32> {
+        let t_len = ids.len();
         let d = self.d_model;
-        let h_dim = d / self.n_heads;
-        let inv_sqrt_hd = 1.0f32 / (h_dim as f32).sqrt();
+        let h_cnt = self.n_heads;
+        let hd = d / h_cnt;
+        let scale = 1.0 / (hd as f32).sqrt();
 
-        // 1. Unigram + Bigram Dual-Hash Embedding + Projection -> tok_x [tok_len, D]
-        let mut tok_x = vec![0.0f32; tok_len * d];
-        let mut e_buf = vec![0.0f32; e_dim];
-        for t in 0..tok_len {
-            let r1 = &self.emb1[enc.u_idx1[t] * e_dim..(enc.u_idx1[t] + 1) * e_dim];
-            let r2 = &self.emb2[enc.u_idx2[t] * e_dim..(enc.u_idx2[t] + 1) * e_dim];
-            let us = enc.u_sign2[t];
-            let bm = enc.b_mask[t];
-            if bm > 0.0 {
-                let br1 = &self.emb1[enc.b_idx1[t] * e_dim..(enc.b_idx1[t] + 1) * e_dim];
-                let br2 = &self.emb2[enc.b_idx2[t] * e_dim..(enc.b_idx2[t] + 1) * e_dim];
-                let bs = enc.b_sign2[t];
-                let bw = BIGRAM_WEIGHT * bm;
-                for k in 0..e_dim {
-                    e_buf[k] = (r1[k] + us * r2[k]) + bw * (br1[k] + bs * br2[k]);
-                }
-            } else {
-                for k in 0..e_dim {
-                    e_buf[k] = r1[k] + us * r2[k];
-                }
+        // Embeddings: on-demand dequantize word_emb[tid] + pos_emb[t] -> emb_ln (eps = 1e-12)
+        let mut x = vec![0.0f32; t_len * d];
+        for (t, &tid) in ids.iter().enumerate() {
+            let ti = tid as usize;
+            let sc = self.word_emb_scales[ti];
+            let w_base = ti * d;
+            let p_base = t * d;
+            let row = &mut x[t * d..(t + 1) * d];
+            for j in 0..d {
+                row[j] = (self.word_emb_q[w_base + j] as f32) * sc + self.pos_emb[p_base + j];
             }
-            let dst = &mut tok_x[t * d..(t + 1) * d];
-            for o in 0..d {
-                let wr = &self.emb_proj_w[o * e_dim..(o + 1) * e_dim];
-                dst[o] = self.emb_proj_b[o] + dot(&e_buf, wr);
-            }
+            layer_norm_inplace(row, &self.emb_ln_w, &self.emb_ln_b);
         }
 
-        // 2a. Full-Resolution Depthwise Conv1d(k=3, stride=1, padding=1) -> dw_out [tok_len, D]
-        let mut dw_out = vec![0.0f32; tok_len * d];
-        for t in 0..tok_len {
-            let dst = &mut dw_out[t * d..(t + 1) * d];
-            let has_left = t > 0;
-            let has_right = t + 1 < tok_len;
-            let cur = &tok_x[t * d..(t + 1) * d];
-            if has_left && has_right {
-                let left = &tok_x[(t - 1) * d..t * d];
-                let right = &tok_x[(t + 1) * d..(t + 2) * d];
-                for c in 0..d {
-                    let wb = c * 3;
-                    dst[c] = self.dw_b[c]
-                        + left[c] * self.dw_w[wb]
-                        + cur[c] * self.dw_w[wb + 1]
-                        + right[c] * self.dw_w[wb + 2];
-                }
-            } else {
-                for c in 0..d {
-                    let wb = c * 3;
-                    let lv = if has_left { tok_x[(t - 1) * d + c] } else { 0.0 };
-                    let rv = if has_right { tok_x[(t + 1) * d + c] } else { 0.0 };
-                    dst[c] = self.dw_b[c]
-                        + lv * self.dw_w[wb]
-                        + cur[c] * self.dw_w[wb + 1]
-                        + rv * self.dw_w[wb + 2];
-                }
-            }
-        }
-
-        // 2b. Pointwise Linear(D, D) + GELU_tanh -> pw_out [tok_len, D]
-        let mut pw_out = vec![0.0f32; tok_len * d];
-        linear_rows(&dw_out, &self.pw_w, &self.pw_b, tok_len, d, d, &mut pw_out);
-        for v in pw_out.iter_mut() {
-            *v = gelu_tanh(*v);
-        }
-
-        // 2c. Edge-Renormalized Anti-Aliased BlurPool [0.25, 0.50, 0.25] (stride=2) -> x [S, D]
-        let s_len = ((tok_len + 1) / 2).min(self.max_seq_len);
-        let mut x = vec![0.0f32; s_len * d];
-        for s in 0..s_len {
-            let center = (s as isize) * 2;
-            let mut w_sum = 0.0f32;
-            let dst = &mut x[s * d..(s + 1) * d];
-            if center - 1 >= 0 && ((center - 1) as usize) < tok_len {
-                let row = &pw_out[((center - 1) as usize) * d..((center - 1) as usize + 1) * d];
-                w_sum += 0.25;
-                for c in 0..d {
-                    dst[c] += 0.25 * row[c];
-                }
-            }
-            if (center as usize) < tok_len {
-                let row = &pw_out[(center as usize) * d..((center as usize) + 1) * d];
-                w_sum += 0.50;
-                for c in 0..d {
-                    dst[c] += 0.50 * row[c];
-                }
-            }
-            if ((center + 1) as usize) < tok_len {
-                let row = &pw_out[((center + 1) as usize) * d..((center + 1) as usize + 1) * d];
-                w_sum += 0.25;
-                for c in 0..d {
-                    dst[c] += 0.25 * row[c];
-                }
-            }
-            let inv_w = 1.0f32 / w_sum.max(1e-6);
-            for c in 0..d {
-                dst[c] *= inv_w;
-            }
-        }
-
-        // 3. Position-Free Transformer Encoder Layers (Pre-LN)
-        let mut norm_buf = vec![0.0f32; s_len * d];
-        let mut qkv_buf = vec![0.0f32; s_len * 3 * d];
-        let mut ctx_buf = vec![0.0f32; s_len * d];
-        let mut proj_buf = vec![0.0f32; s_len * d];
-        let mut ff_buf = vec![0.0f32; s_len * self.d_ff];
-        let mut attn_scores = vec![0.0f32; s_len];
+        let mut qkv_all = vec![0.0f32; t_len * 3 * d];
+        let mut attn_scores = vec![0.0f32; t_len];
+        let mut ctx_all = vec![0.0f32; t_len * d];
+        let mut proj_buf = vec![0.0f32; d];
+        let mut ff_buf = vec![0.0f32; self.d_ff];
 
         for blk in &self.blocks {
-            layer_norm_rows(&x, &blk.ln1_w, &blk.ln1_b, s_len, d, &mut norm_buf);
-            linear_rows(&norm_buf, &blk.qkv_w, &blk.qkv_b, s_len, d, 3 * d, &mut qkv_buf);
-
-            for v in ctx_buf.iter_mut() {
-                *v = 0.0;
+            // Post-LN BERT: QKV computed directly from x
+            for t in 0..t_len {
+                linear(
+                    &x[t * d..(t + 1) * d],
+                    &blk.qkv_w,
+                    &blk.qkv_b,
+                    &mut qkv_all[t * 3 * d..(t + 1) * 3 * d],
+                );
             }
-            for h in 0..self.n_heads {
-                let h_off = h * h_dim;
-                for qi in 0..s_len {
-                    let q_slice = &qkv_buf[qi * 3 * d + h_off..qi * 3 * d + h_off + h_dim];
-                    let mut max_s = f32::NEG_INFINITY;
-                    for ki in 0..s_len {
-                        let k_slice =
-                            &qkv_buf[ki * 3 * d + d + h_off..ki * 3 * d + d + h_off + h_dim];
-                        let sc = dot(q_slice, k_slice) * inv_sqrt_hd;
-                        attn_scores[ki] = sc;
-                        if sc > max_s {
-                            max_s = sc;
+
+            ctx_all.fill(0.0);
+            for h in 0..h_cnt {
+                for t in 0..t_len {
+                    let q = &qkv_all[t * 3 * d + h * hd..t * 3 * d + (h + 1) * hd];
+                    let mut max_sc = f32::NEG_INFINITY;
+                    for s in 0..t_len {
+                        let k = &qkv_all[s * 3 * d + d + h * hd..s * 3 * d + d + (h + 1) * hd];
+                        let sc = dot_f32(q, k) * scale;
+                        attn_scores[s] = sc;
+                        if sc > max_sc {
+                            max_sc = sc;
                         }
                     }
                     let mut sum_exp = 0.0f32;
-                    for ki in 0..s_len {
-                        let e = (attn_scores[ki] - max_s).exp();
-                        attn_scores[ki] = e;
+                    for s in 0..t_len {
+                        let e = (attn_scores[s] - max_sc).exp();
+                        attn_scores[s] = e;
                         sum_exp += e;
                     }
-                    let inv_sum = 1.0f32 / sum_exp.max(1e-9);
-                    let dst = &mut ctx_buf[qi * d + h_off..qi * d + h_off + h_dim];
-                    for ki in 0..s_len {
-                        let w = attn_scores[ki] * inv_sum;
-                        let v_slice = &qkv_buf
-                            [ki * 3 * d + 2 * d + h_off..ki * 3 * d + 2 * d + h_off + h_dim];
-                        for m in 0..h_dim {
-                            dst[m] += w * v_slice[m];
+                    let inv_sum = 1.0 / sum_exp;
+                    let dst = &mut ctx_all[t * d + h * hd..t * d + (h + 1) * hd];
+                    for s in 0..t_len {
+                        let w = attn_scores[s] * inv_sum;
+                        let v = &qkv_all[s * 3 * d + 2 * d + h * hd..s * 3 * d + 2 * d + (h + 1) * hd];
+                        for j in 0..hd {
+                            dst[j] += w * v[j];
                         }
                     }
                 }
             }
 
-            linear_rows(&ctx_buf, &blk.out_w, &blk.out_b, s_len, d, d, &mut proj_buf);
-            for i in 0..x.len() {
-                x[i] += proj_buf[i];
-            }
+            for t in 0..t_len {
+                // x = ln1(x + out_proj(ctx))
+                linear(&ctx_all[t * d..(t + 1) * d], &blk.out_w, &blk.out_b, &mut proj_buf);
+                let row = &mut x[t * d..(t + 1) * d];
+                for j in 0..d {
+                    row[j] += proj_buf[j];
+                }
+                layer_norm_inplace(row, &blk.ln1_w, &blk.ln1_b);
 
-            layer_norm_rows(&x, &blk.ln2_w, &blk.ln2_b, s_len, d, &mut norm_buf);
-            linear_rows(&norm_buf, &blk.ff1_w, &blk.ff1_b, s_len, d, self.d_ff, &mut ff_buf);
-            for v in ff_buf.iter_mut() {
-                *v = gelu_tanh(*v);
+                // x = ln2(x + ff2(gelu_tanh(ff1(x))))
+                linear(row, &blk.ff1_w, &blk.ff1_b, &mut ff_buf);
+                for v in &mut ff_buf {
+                    *v = gelu_tanh(*v);
+                }
+                linear(&ff_buf, &blk.ff2_w, &blk.ff2_b, &mut proj_buf);
+                for j in 0..d {
+                    row[j] += proj_buf[j];
+                }
+                layer_norm_inplace(row, &blk.ln2_w, &blk.ln2_b);
             }
-            linear_rows(&ff_buf, &blk.ff2_w, &blk.ff2_b, s_len, self.d_ff, d, &mut proj_buf);
-            for i in 0..x.len() {
-                x[i] += proj_buf[i];
+        }
+
+        // Mean pool over all valid tokens -> head_ln -> head_fc
+        let mut pooled = vec![0.0f32; d];
+        for t in 0..t_len {
+            let row = &x[t * d..(t + 1) * d];
+            for j in 0..d {
+                pooled[j] += row[j];
+            }
+        }
+        let inv_t = 1.0 / t_len.max(1) as f32;
+        for v in &mut pooled {
+            *v *= inv_t;
+        }
+        layer_norm_inplace(&mut pooled, &self.head_ln_w, &self.head_ln_b);
+
+        let mut logits = vec![0.0f32; self.num_dims];
+        linear(&pooled, &self.head_fc_w, &self.head_fc_b, &mut logits);
+        logits
+    }
+
+    pub fn score_text(&self, text: &str) -> (Vec<f32>, usize) {
+        let raw_ids = self.vocab.encode_raw(text);
+        let raw_len = raw_ids.len();
+        let windows = get_short_windows(&raw_ids, self.window_size, self.window_stride, self.max_windows);
+
+        let mut agg = vec![0.0f32; self.num_dims];
+        let mut first = true;
+        for w in &windows {
+            let lg = self.score_window(w);
+            if first {
+                agg.copy_from_slice(&lg);
+                first = false;
+            } else {
+                for i in 0..self.num_dims {
+                    if i < 4 {
+                        if lg[i] > agg[i] {
+                            agg[i] = lg[i];
+                        }
+                    } else {
+                        agg[i] += lg[i];
+                    }
+                }
+            }
+        }
+        if windows.len() > 1 {
+            let inv = 1.0 / windows.len() as f32;
+            for i in 4..self.num_dims {
+                agg[i] *= inv;
             }
         }
 
-        // 4. Final LayerNorm
-        layer_norm_rows(&x, &self.ln_final_w, &self.ln_final_b, s_len, d, &mut norm_buf);
+        let gate = if self.use_ev_gate {
+            let ratio = raw_len as f32 / 4.0;
+            1.0 - (-(ratio * ratio)).exp()
+        } else {
+            1.0
+        };
 
-        // 5. Dual Per-Dimension Attention Pooling (Dim-A + Dim-B) + Mean Pooling
-        let mut scores_a = vec![0.0f32; s_len];
-        let mut scores_b = vec![0.0f32; s_len];
-        let mut max_a = f32::NEG_INFINITY;
-        let mut max_b = f32::NEG_INFINITY;
-        let pw_a = &self.pool_w[0..d];
-        let pw_b = &self.pool_w[d..2 * d];
-        for s in 0..s_len {
-            let row = &norm_buf[s * d..(s + 1) * d];
-            let sa = self.pool_b[0] + dot(row, pw_a);
-            let sb = self.pool_b[1] + dot(row, pw_b);
-            scores_a[s] = sa;
-            scores_b[s] = sb;
-            if sa > max_a {
-                max_a = sa;
-            }
-            if sb > max_b {
-                max_b = sb;
-            }
+        let mut probs = vec![0.0f32; self.num_dims];
+        for i in 0..self.num_dims {
+            let p = sigmoid(agg[i] * self.cal_scale[i] + self.cal_bias[i]);
+            probs[i] = if self.use_ev_gate && i < 4 { p * gate } else { p };
         }
-        let mut sum_a = 0.0f32;
-        let mut sum_b = 0.0f32;
-        for s in 0..s_len {
-            let ea = (scores_a[s] - max_a).exp();
-            let eb = (scores_b[s] - max_b).exp();
-            scores_a[s] = ea;
-            scores_b[s] = eb;
-            sum_a += ea;
-            sum_b += eb;
-        }
-        let inv_a = 1.0f32 / sum_a.max(1e-9);
-        let inv_b = 1.0f32 / sum_b.max(1e-9);
-        let inv_s = 1.0f32 / (s_len as f32);
-
-        let fused_dim = 3 * d + self.style_dim;
-        let mut fused = vec![0.0f32; fused_dim];
-        // Smooth Bayesian minimum-evidence shrinkage for ultra-short inputs (bit-identical to Python!)
-        let tl_ratio = (tok_len as f32) / 10.0f32;
-        let ev_gate = 1.0f32 - (-(tl_ratio * tl_ratio)).exp();
-        for s in 0..s_len {
-            let wa = scores_a[s] * inv_a * ev_gate;
-            let wb = scores_b[s] * inv_b * ev_gate;
-            let ws = inv_s * ev_gate;
-            let row = &norm_buf[s * d..(s + 1) * d];
-            for c in 0..d {
-                fused[c] += wa * row[c];
-                fused[d + c] += wb * row[c];
-                fused[2 * d + c] += ws * row[c];
-            }
-        }
-        for k in 0..self.style_dim {
-            let std = self.style_std[k].max(1e-4);
-            fused[3 * d + k] = ((style_feats[k] - self.style_mean[k]) / std) * ev_gate;
-        }
-
-        // 6. MLP Head + Post-hoc Platt Calibration
-        let mut h1 = vec![0.0f32; self.head_hidden];
-        for o in 0..self.head_hidden {
-            let wr = &self.head1_w[o * fused_dim..(o + 1) * fused_dim];
-            h1[o] = gelu_tanh(self.head1_b[o] + dot(&fused, wr));
-        }
-
-        let logit_a = self.head2_b[0] + dot(&h1, &self.head2_w[0..self.head_hidden]);
-        let logit_b = self.head2_b[1] + dot(&h1, &self.head2_w[self.head_hidden..2 * self.head_hidden]);
-
-        let prob_a = sigmoid(logit_a * self.cal_scale[0] + self.cal_bias[0]);
-        let prob_b = sigmoid(logit_b * self.cal_scale[1] + self.cal_bias[1]);
-        let combined = combine_scores(prob_a, prob_b);
-
-        (prob_a, prob_b, combined, tok_len)
+        (probs, raw_len)
     }
 }

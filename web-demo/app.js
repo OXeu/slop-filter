@@ -1,184 +1,285 @@
-const PRESETS = [
+const DIM_NAMES = [
+  "ai_slop",
+  "promo_ad",
+  "clickbait_hype",
+  "skit_digest",
+  "tech_dev",
+  "knowledge_qa",
+  "factual_news",
+  "human_social",
+];
+
+const DIM_LABELS = {
+  ai_slop: "AI 腔 / 注水套话",
+  promo_ad: "营销推广 / 软文引流",
+  clickbait_hype: "标题党 / 情绪引战",
+  skit_digest: "段子剧场 / 搬运速报",
+  tech_dev: "技术工程 / 排错实践",
+  knowledge_qa: "知识科普 / 深度问答",
+  factual_news: "客观资讯 / 事实公告",
+  human_social: "真实讨论 / 生活体验",
+};
+
+const POLICY_PRESETS = {
+  balanced: { label: "均衡去噪", weights: [1.0, 1.0, 1.0, 1.0, -0.35, -0.25, 0.0, 0.0] },
+  geek: { label: "极客阅读", weights: [1.0, 1.0, 1.0, 0.6, -0.6, -0.4, -0.3, 0.0] },
+  signal_only: { label: "只看干货", weights: [1.0, 1.0, 1.0, 1.0, -0.5, -0.4, -0.3, 0.75] },
+  ads_bait_only: { label: "只去广告/标题党", weights: [0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0] },
+  observe: { label: "仅标签观察", weights: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] },
+};
+
+const SAMPLE_PRESETS = [
   {
-    label: "图1风格 · 引战传闻",
-    text: "不是，怎么都在传新一代大模型今晚要空降？！\n\n还以为年底就拿个小版本糊弄我们\n\n结果后台配额里连新标识都被翻出来了？？？\n\n@grok 赶紧核实一下，是真的吗？",
+    label: "AI 注水腔",
+    text: "真正厉害的人从不急着证明自己。成长不是一条笔直的高速公路，而是一场在迷雾里独自校准罗盘的漫长修行。慢一点没关系，因为风会把浮躁吹散，只留下扎根最深的树。",
   },
   {
-    label: "图2风格 · 营销壳子整活",
-    text: "🚨 四步解决模型降智问题 ‼️ ‼️ ‼️\n\n0. 下载客户端\n1. 切换到最高版本\n2. 推理等级拉到最大\n3. （必做）点击桌面小猫向隔壁模型借取智力！\n\n直接超越所有竞品！",
+    label: "软文推广",
+    text: "这款轻薄防晒衣面料冰凉透气，显瘦不挑身材，现在直播间下单立减50，库存有限速冲！评论区扣1领券。",
   },
   {
-    label: "图3风格 · 重度AI评论体",
-    text: "10 天前宣称「彻底解决控制难题」的团队，今晚终于交出第一份真机答卷了：18M 参数、纯仿真轨迹、5ms 推理。\n\n先看这次真正硬的部分：\n他没有只剪十几秒高光，而是把 1 倍原速的无剪辑长录像全挂出来了。更值得细看的是多任务抗干扰测试。\n\n但评论区的追问也很现实，两件事依然得分开看：\n第一，目前只有演示视频，论文和代码库都还没放出来，外界没法复现，也看不到失败边界。\n第二，本质上这依然是高频运动小脑，离「彻底改写多模态新时代」的宏大叙事，中间依然隔着长程规划和跨模态泛化这几道墙。\n\n接下来真正定调的，还是论文、开源代码，以及放进标准评测里能跑出什么数。",
+    label: "标题党引战",
+    text: "刚试了最新版，彻底震撼到了！以前两天的工作喝杯咖啡直接一把过，还在手写样板代码的兄弟可以提前考虑转行了。",
   },
   {
-    label: "图4风格 · 一行一段边界帖",
-    text: "官方的圣诞彩蛋，被我提前拆了。\n\n扒了一下最新安装包，12 月 25 号重置额度，文案都写好了。\n\n连动画都做完了，输入框上扣了顶帽子。\n\n所以这两天别省着用了，抓紧测。\n\n平时防我跟防贼一样，过节了知道给我戴帽子了。",
+    label: "搬运速报",
+    text: "iOS 微信这几天又悄悄灰度了一批功能，视频通话能调布局，消息朗读能换音色，群聊能看进群时间。没收到不代表没更新，是灰度还没轮到你。",
   },
   {
-    label: "EN · AI Slop Essay",
-    text: "Everyone is debating the latest browser engine update on the surface, but the real story isn't raw benchmark speed — it's the quiet architecture of local-first computing.\n\nLet's unpack why this actually matters. It doesn't merely optimize legacy pipelines; rather, it redefines what feels possible on consumer hardware. On one hand, memory savings are compelling. On the other hand, ecosystem compatibility remains a sobering hurdle. Ultimately, in an era defined by rapid shifts, durability belongs to those who grasp the deeper paradigm.",
+    label: "技术排错",
+    text: "把 SQLite 的 busy_timeout 设成 5000ms 之后，并发写偶发报错的问题总算消失了。顺便把同步模式改成了 NORMAL，WAL 模式下性能稳了不少。",
   },
   {
-    label: "EN · X Thread Clickbait",
-    text: "STOP EVERYTHING. 🚨\n\n99% of developers are profiling CPU bottlenecks completely WRONG.\n\nHere's the exact 3-step playbook (bookmark this before it gets buried!) 🧵👇\n\n1. Delete your old tooling immediately\n2. Turn on the hidden profiler flag\n3. Watch your latency drop 10x overnight!!\n\nLike & RT so your team doesn't miss this!! 🔥",
+    label: "知识科普",
+    text: "TCP 三次握手是为了确认双方的发送与接收能力正常。SYN 携带初始序列号 ISN，ACK 对收到的序列号加一确认，避免旧连接报文误建立会话。",
   },
   {
-    label: "防误杀 · 正常「不是…而是…」",
-    text: "查了一小时日志，线上 502 不是数据库连接打满了，而是 Nginx 反代超时默认设成了 30 秒，改成 90 秒重启就恢复正常了。",
+    label: "客观资讯",
+    text: "The central bank held its benchmark interest rate steady at 4.5% on Wednesday, citing moderating inflation and stable employment figures.",
   },
   {
-    label: "防误杀 · 正常编号复现步骤",
-    text: "本地编译报错复现步骤：\n1. 拉取最新主分支代码\n2. 执行 cargo build --target wasm32-unknown-unknown\n3. 观察链接阶段提示缺少标准库目标\n用 rustup target add 补齐即可解决。",
-  },
-  {
-    label: "防误杀 · EN Clean Note",
-    text: "Turns out the build error wasn't a missing Rust crate, it was just an outdated path variable in my Windows shell profile.",
-  },
-  {
-    label: "防误杀 · 真实 GitHub Issue",
-    text: "设置中已经选中在前台显示了。前台不显示，我想知道这个页面怎么在rin后台创建，因为一般关于页都是页面，不放转载声明，但是我没发现后台有管理和创建页面的选项？页面自定义的链接中也不显示时间，我想不通过导入的方式，直接在文章中怎么创建？您能明白我的意思吗？\n就是进入后页面的链接直接是 https://347777.xyz/wordpress-js-zhuanyi 这样的而不是 https://347777.xyz/2026/06/about 的，我不知道怎么表述就是不带这个 2026/06/ 的页面，在rin的后台如何创建？\nExpected vs Actual Behavior / 预期行为与实际结果\n页面在文章中不显示是逻辑是对的，但是后台怎么创建页面？我刚开始以为rin不支持页面，后来导入了wordpress后发现是支持的。在文章编辑页看了也没有什么特殊选项啊。",
+    label: "日常吐槽",
+    text: "今天地铁空调开得跟冰窖一样，穿了件薄衬衫冻得直打哆嗦。早知道出门带件外套了，晚上回家赶紧喝点热水。",
   },
 ];
 
-const statusEl = document.getElementById("engine-status");
-const metaStrip = document.getElementById("meta-strip");
-const metaSize = document.getElementById("meta-size");
-const metaArch = document.getElementById("meta-arch");
-const metaLoad = document.getElementById("meta-load");
-const presetGrid = document.getElementById("preset-grid");
-const inputEl = document.getElementById("input-text");
-const sliderEl = document.getElementById("threshold-slider");
-const thresholdValEl = document.getElementById("threshold-val");
-const verdictEl = document.getElementById("verdict-badge");
-const metricMs = document.getElementById("metric-ms");
-const metricTokens = document.getElementById("metric-tokens");
-const valA = document.getElementById("val-a");
-const valB = document.getElementById("val-b");
-const valC = document.getElementById("val-c");
-const barA = document.getElementById("bar-a");
-const barB = document.getElementById("bar-b");
-const barC = document.getElementById("bar-c");
-const benchBox = document.getElementById("bench-box");
-
-const worker = new Worker(new URL("./inference-worker.js", import.meta.url), { type: "module" });
-let reqId = 0;
-let lastResult = null;
-let debounceTimer = null;
-
-function renderMeta(meta) {
-  if (!meta) return;
-  const totalKb = (meta.wasmBytes + meta.sfmBytes) / 1024;
-  metaSize.textContent = `总包体积: ${totalKb.toFixed(1)} KB (SFM ${(meta.sfmBytes / 1024).toFixed(1)} KB + WASM ${(meta.wasmBytes / 1024).toFixed(1)} KB)`;
-  metaArch.textContent = `架构: DualHash B=${meta.hashBuckets} E=${meta.embedDim} → D=${meta.dModel} L=${meta.nLayers} H=${meta.nHeads}`;
-  metaLoad.textContent = `加载耗时: ${meta.loadMs.toFixed(1)} ms${meta.fromCache ? " (Cache API)" : ""}`;
-  metaStrip.hidden = false;
-  statusEl.textContent = "WASM 推理核就绪（离主线程运行）";
-}
-
-function renderVerdict(result) {
-  lastResult = result;
-  const thr = parseFloat(sliderEl.value);
-  const warnThr = Math.max(0.35, thr - 0.25);
-
-  valA.textContent = result.dimA.toFixed(3);
-  valB.textContent = result.dimB.toFixed(3);
-  valC.textContent = result.combined.toFixed(3);
-  barA.style.width = `${(result.dimA * 100).toFixed(1)}%`;
-  barB.style.width = `${(result.dimB * 100).toFixed(1)}%`;
-  barC.style.width = `${(result.combined * 100).toFixed(1)}%`;
-  metricMs.textContent = `${result.inferMs.toFixed(2)} ms`;
-  metricTokens.textContent = `${result.tokens} tokens`;
-
-  verdictEl.className = "verdict-badge";
-  if (result.combined >= thr) {
-    verdictEl.classList.add("block");
-    verdictEl.textContent = `建议折叠 / 过滤（≥ ${thr.toFixed(2)}）`;
-  } else if (result.combined >= warnThr) {
-    verdictEl.classList.add("warn");
-    verdictEl.textContent = `轻度灰显 / 警戒（${warnThr.toFixed(2)} ~ ${thr.toFixed(2)}）`;
-  } else {
-    verdictEl.classList.add("pass");
-    verdictEl.textContent = `正常放行（< ${warnThr.toFixed(2)}）`;
-  }
-}
-
-worker.addEventListener("message", ({ data }) => {
-  if (data.type === "ready") {
-    renderMeta(data.meta);
-  } else if (data.type === "result") {
-    renderMeta(data.meta);
-    if (data.id === reqId) {
-      renderVerdict(data.result);
+function computePolicyScore(scores, weights) {
+  let riskMax = 0, oneMinusProd = 1, protMax = 0;
+  for (let i = 0; i < DIM_NAMES.length; i++) {
+    const s = Math.max(0, Math.min(1, scores[i] || 0));
+    const w = Math.max(-1, Math.min(1, weights[i] || 0));
+    if (w > 0) {
+      const p = Math.min(1, w * s);
+      if (p > riskMax) riskMax = p;
+      oneMinusProd *= 1 - p;
+    } else if (w < 0) {
+      const pr = Math.min(1, -w * s);
+      if (pr > protMax) protMax = pr;
     }
-  } else if (data.type === "benchmark_result") {
-    const s = data.stats;
-    benchBox.hidden = false;
-    benchBox.textContent =
-      `Browser WASM Benchmark (${s.runs} runs): ` +
-      `mean=${s.meanMs.toFixed(3)} ms | p50=${s.p50Ms.toFixed(3)} ms | ` +
-      `p95=${s.p95Ms.toFixed(3)} ms | p99=${s.p99Ms.toFixed(3)} ms`;
-  } else if (data.type === "error") {
-    statusEl.textContent = `加载失败: ${data.message}（请通过 scripts/serve_demo.py 启动本地 HTTP 服务）`;
   }
+  return Math.max(0, Math.min(1, (0.5 * riskMax + 0.5 * (1 - oneMinusProd)) * (1 - 0.55 * protMax)));
+}
+
+const el = (id) => document.getElementById(id);
+let weights = [...POLICY_PRESETS.balanced.weights];
+let lastScores = new Array(DIM_NAMES.length).fill(0);
+let lastMs = null;
+let lastTokens = null;
+
+const worker = new Worker("./inference-worker.js", { type: "module" });
+let reqSeq = 1;
+const pending = new Map();
+
+worker.addEventListener("message", (ev) => {
+  const { id, type, payload, error } = ev.data;
+  const p = pending.get(id);
+  if (!p) return;
+  pending.delete(id);
+  if (error) p.reject(new Error(error));
+  else p.resolve({ type, payload });
 });
 
-function triggerScore() {
-  const text = inputEl.value;
+function callWorker(type, payload) {
+  const id = reqSeq++;
+  return new Promise((resolve, reject) => {
+    pending.set(id, { resolve, reject });
+    worker.postMessage({ id, type, payload });
+  });
+}
+
+let modelReady = false;
+async function ensureModel() {
+  if (modelReady) return;
+  el("engine-status").textContent = "正在加载 WASM 与模型...";
+  const { payload } = await callWorker("init", {
+    wasmUrl: "../dist/slop_filter_wasm.wasm",
+    modelUrl: "../dist/model.sfm",
+  });
+  modelReady = true;
+  el("engine-status").textContent = "就绪（纯本地 WASM SIMD128）";
+  el("meta-strip").hidden = false;
+  const modelSizeLabel = payload.modelBytes >= 1024 * 1024
+    ? `${(payload.modelBytes / (1024 * 1024)).toFixed(1)} MB`
+    : `${(payload.modelBytes / 1024).toFixed(0)} KB`;
+  el("meta-size").textContent = `模型 ${modelSizeLabel} · WASM ${(payload.wasmBytes / 1024).toFixed(0)} KB`;
+  el("meta-arch").textContent = `vocab ${payload.info.vocabSize} · L${payload.info.nLayers} D${payload.info.dModel} H${payload.info.nHeads}`;
+  el("meta-load").textContent = `冷启动 ${payload.initMs.toFixed(1)} ms`;
+}
+
+function renderBars(containerId, indices, kind) {
+  const box = el(containerId);
+  box.innerHTML = "";
+  for (const idx of indices) {
+    const name = DIM_NAMES[idx];
+    const p = Math.max(0, Math.min(1, lastScores[idx] || 0));
+    const row = document.createElement("div");
+    row.className = "bar-row";
+    row.innerHTML = `
+      <div class="bar-head">
+        <span class="bar-name">${DIM_LABELS[name]}</span>
+        <strong>${(p * 100).toFixed(1)}%</strong>
+      </div>
+      <div class="bar-track"><div class="bar-fill ${kind}" style="width:${(p * 100).toFixed(1)}%"></div></div>
+    `;
+    box.appendChild(row);
+  }
+}
+
+function renderVerdict() {
+  const threshold = Number(el("threshold-slider").value);
+  const pol = computePolicyScore(lastScores, weights);
+  el("metric-policy").textContent = pol.toFixed(3);
+  el("metric-ms").textContent = lastMs === null ? "—" : `${lastMs.toFixed(2)} ms`;
+  el("metric-tokens").textContent = lastTokens === null ? "—" : `${lastTokens} tokens`;
+
+  const badge = el("verdict-badge");
+  if (!el("input-text").value.trim()) {
+    badge.textContent = "等待输入";
+    badge.className = "verdict-badge neutral";
+  } else if (pol >= threshold) {
+    badge.textContent = "折叠 / 拦截";
+    badge.className = "verdict-badge noise";
+  } else {
+    badge.textContent = "正常保留";
+    badge.className = "verdict-badge normal";
+  }
+
+  const top = DIM_NAMES.map((name, i) => ({ name, p: lastScores[i] || 0 }))
+    .sort((a, b) => b.p - a.p)
+    .slice(0, 2);
+  const tags = el("top-tags");
+  tags.innerHTML = "";
+  if (el("input-text").value.trim()) {
+    for (const item of top) {
+      const span = document.createElement("span");
+      span.className = "tag-pill";
+      span.textContent = `${DIM_LABELS[item.name]} ${(item.p * 100).toFixed(0)}%`;
+      tags.appendChild(span);
+    }
+  }
+
+  renderBars("bars-noise", [0, 1, 2, 3], "noise");
+  renderBars("bars-normal", [4, 5, 6, 7], "normal");
+}
+
+async function scoreCurrent() {
+  const text = el("input-text").value;
   if (!text.trim()) {
-    verdictEl.className = "verdict-badge neutral";
-    verdictEl.textContent = "等待输入";
+    lastScores = new Array(DIM_NAMES.length).fill(0);
+    lastMs = null;
+    lastTokens = null;
+    renderVerdict();
     return;
   }
-  statusEl.textContent = "推理中…";
-  reqId += 1;
-  worker.postMessage({ type: "infer", id: reqId, text });
+  try {
+    await ensureModel();
+    const { payload } = await callWorker("score", { text });
+    lastScores = payload.scores;
+    lastMs = payload.ms;
+    lastTokens = payload.tokLen;
+    renderVerdict();
+  } catch (err) {
+    el("engine-status").textContent = `未找到本地构建产物：${err.message}（先运行 train_student.py 与 build_wasm.sh）`;
+  }
 }
 
-for (const preset of PRESETS) {
+// Mount preset buttons
+const presetGrid = el("preset-grid");
+SAMPLE_PRESETS.forEach((p) => {
   const btn = document.createElement("button");
   btn.type = "button";
-  btn.className = "preset-btn";
-  btn.textContent = preset.label;
+  btn.className = "chip";
+  btn.textContent = p.label;
   btn.addEventListener("click", () => {
-    inputEl.value = preset.text;
-    triggerScore();
+    el("input-text").value = p.text;
+    scoreCurrent();
   });
   presetGrid.appendChild(btn);
-}
-
-inputEl.addEventListener("input", () => {
-  clearTimeout(debounceTimer);
-  debounceTimer = setTimeout(triggerScore, 80);
 });
 
-sliderEl.addEventListener("input", () => {
-  thresholdValEl.textContent = parseFloat(sliderEl.value).toFixed(2);
-  if (lastResult) renderVerdict(lastResult);
+const policyGrid = el("policy-presets");
+const matrixBox = el("custom-matrix");
+const selects = [];
+
+DIM_NAMES.forEach((name, idx) => {
+  const row = document.createElement("div");
+  row.className = "matrix-row";
+  const lbl = document.createElement("span");
+  lbl.textContent = DIM_LABELS[name];
+  const sel = document.createElement("select");
+  sel.innerHTML = `
+    <option value="1">屏蔽 (1.0)</option>
+    <option value="0.6">轻度 (0.6)</option>
+    <option value="0">忽略 (0.0)</option>
+    <option value="-0.35">保护 (-0.35)</option>
+    <option value="-0.6">强护 (-0.6)</option>
+  `;
+  const nearest = [1, 0.6, 0, -0.35, -0.6].reduce((a, b) => Math.abs(b - weights[idx]) < Math.abs(a - weights[idx]) ? b : a);
+  sel.value = String(nearest);
+  sel.addEventListener("change", () => { weights[idx] = Number(sel.value); renderVerdict(); });
+  selects.push(sel);
+  row.append(lbl, sel);
+  matrixBox.appendChild(row);
 });
 
-document.getElementById("btn-score").addEventListener("click", triggerScore);
-document.getElementById("btn-clear").addEventListener("click", () => {
-  inputEl.value = "";
-  lastResult = null;
-  valA.textContent = "0.000";
-  valB.textContent = "0.000";
-  valC.textContent = "0.000";
-  barA.style.width = "0%";
-  barB.style.width = "0%";
-  barC.style.width = "0%";
-  metricMs.textContent = "—";
-  metricTokens.textContent = "—";
-  verdictEl.className = "verdict-badge neutral";
-  verdictEl.textContent = "等待输入";
-});
-
-document.getElementById("btn-bench").addEventListener("click", () => {
-  benchBox.hidden = false;
-  benchBox.textContent = "正在浏览器 Web Worker 中运行 600+ 次 WASM 推理压测…";
-  worker.postMessage({
-    type: "benchmark",
-    texts: PRESETS.map((p) => p.text),
-    iters: 70,
+Object.entries(POLICY_PRESETS).forEach(([key, p]) => {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = key === "balanced" ? "chip active" : "chip";
+  btn.textContent = p.label;
+  btn.addEventListener("click", () => {
+    policyGrid.querySelectorAll(".chip").forEach((c) => c.classList.remove("active"));
+    btn.classList.add("active");
+    weights = [...p.weights];
+    weights.forEach((w, idx) => {
+      const nearest = [1, 0.6, 0, -0.35, -0.6].reduce((a, b) => Math.abs(b - w) < Math.abs(a - w) ? b : a);
+      selects[idx].value = String(nearest);
+    });
+    renderVerdict();
   });
+  policyGrid.appendChild(btn);
 });
+
+el("threshold-slider").addEventListener("input", () => {
+  el("threshold-val").textContent = Number(el("threshold-slider").value).toFixed(2);
+  renderVerdict();
+});
+el("btn-score").addEventListener("click", scoreCurrent);
+el("btn-clear").addEventListener("click", () => { el("input-text").value = ""; scoreCurrent(); });
+el("btn-bench").addEventListener("click", async () => {
+  try {
+    await ensureModel();
+    const t0 = performance.now();
+    for (let i = 0; i < 20; i++) {
+      await callWorker("score", { text: SAMPLE_PRESETS[i % SAMPLE_PRESETS.length].text });
+    }
+    const elapsed = performance.now() - t0;
+    const box = el("bench-box");
+    box.hidden = false;
+    box.textContent = `浏览器端连续推理 20 条样本耗时 ${elapsed.toFixed(1)} ms（均值 ${(elapsed / 20).toFixed(2)} ms/条）`;
+  } catch (err) {
+    el("engine-status").textContent = `压测失败：${err.message}`;
+  }
+});
+
+renderVerdict();
