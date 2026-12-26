@@ -4,7 +4,7 @@
 // @homepageURL  https://github.com/OXeu/slop-filter
 // @downloadURL  https://github.com/OXeu/slop-filter/releases/latest/download/slop-filter.user.js
 // @updateURL    https://github.com/OXeu/slop-filter/releases/latest/download/slop-filter.user.js
-// @version      1.0.3
+// @version      1.0.4
 // @description  本地毫秒级 8 维中英文本分类（4 类干扰信号 + 4 类正常内容），按个人偏好屏蔽/忽略/保护。首次运行自动从 GitHub Release 拉取并缓存模型与 WASM（内置纯 JS 兜底引擎）。
 // @author       SlopFilter
 // @match        https://x.com/*
@@ -42,6 +42,8 @@
   const MODEL_CHUNK_PREFIX = "sf_model_c";
   const WASM_CHUNK_PREFIX = "sf_wasm_c";
   const PREFS_KEY = "sf_user_prefs";
+  const FEEDBACK_KEY = "sf_feedback_samples_v1";
+  const FEEDBACK_MAX = 2000;
 
   const NUM_DIMS = 8;
   const DIM_NAMES = [
@@ -91,6 +93,104 @@
     }
     const rawRisk = 0.5 * riskMax + 0.5 * (1.0 - oneMinusProd);
     return Math.min(Math.max(rawRisk * (1.0 - 0.55 * protMax), 0), 1);
+  }
+
+  function getDimDisplayLabel(dimName, postKind = "post", short = false) {
+    if (dimName === "clickbait_hype") {
+      if (postKind === "reply") return short ? "情绪引战" : "情绪引战 / 夸张煽动";
+      return short ? "标题党 / 引战" : "标题党 / 情绪引战";
+    }
+    const base = DIM_LABELS_ZH[dimName] || dimName;
+    return short ? base.split(" / ")[0] : base;
+  }
+
+  function buildFeedbackRecord({
+    text,
+    hash,
+    scores,
+    weights = DEFAULT_WEIGHTS,
+    threshold = 0.6,
+    topDim = "",
+    feedbackType = "false_positive",
+    postKind = "post",
+    site = "",
+    pageUrl = "",
+    postUrl = "",
+    modelVersion = "",
+    modelSha256 = "",
+    note = "",
+  }) {
+    const fType = feedbackType === "false_negative" ? "false_negative" : "false_positive";
+    const safeScores = Array.from({ length: NUM_DIMS }, (_, i) => Number((Number(scores && scores[i]) || 0).toFixed(4)));
+    const scoreMap = {};
+    for (let i = 0; i < NUM_DIMS; i++) scoreMap[DIM_NAMES[i]] = safeScores[i];
+    const safeWeights = Array.from({ length: NUM_DIMS }, (_, i) => Number(weights && weights[i] !== undefined ? weights[i] : DEFAULT_WEIGHTS[i]));
+    return {
+      id: String(hash || hashText(String(text || ""))),
+      feedback_type: fType,
+      expected_group: fType === "false_negative" ? "noise" : "normal",
+      text: String(text || ""),
+      post_kind: postKind === "reply" ? "reply" : "post",
+      site: String(site || ""),
+      page_url: String(pageUrl || ""),
+      post_url: String(postUrl || ""),
+      policy_score: Number(computePolicyScore(safeScores, safeWeights).toFixed(4)),
+      threshold: Number((Number(threshold) || 0.6).toFixed(2)),
+      top_dim: String(topDim || DIM_NAMES[0]),
+      scores: scoreMap,
+      weights: safeWeights,
+      model_version: String(modelVersion || ""),
+      model_sha256: String(modelSha256 || ""),
+      note: String(note || ""),
+      created_at: new Date().toISOString(),
+    };
+  }
+
+  function loadFeedbackSamples(gmGet) {
+    const get = gmGet || ((k, d) => GM_getValue(k, d));
+    try {
+      const raw = get(FEEDBACK_KEY, []);
+      if (!Array.isArray(raw)) return [];
+      return raw.filter((item) => item && typeof item === "object" && typeof item.id === "string" && typeof item.text === "string");
+    } catch {
+      return [];
+    }
+  }
+
+  function upsertFeedbackSample(record, gmGet, gmSet) {
+    const get = gmGet || ((k, d) => GM_getValue(k, d));
+    const set = gmSet || ((k, v) => GM_setValue(k, v));
+    const prev = loadFeedbackSamples(get);
+    const keyType = record.feedback_type === "false_negative" ? "false_negative" : "false_positive";
+    const filtered = prev.filter((item) => !(item.id === record.id && item.feedback_type === keyType));
+    const existed = filtered.length !== prev.length;
+    const list = [record, ...filtered].slice(0, FEEDBACK_MAX);
+    set(FEEDBACK_KEY, list);
+    return { list, existed, total: list.length };
+  }
+
+  function removeFeedbackSample(id, feedbackType, gmGet, gmSet) {
+    const get = gmGet || ((k, d) => GM_getValue(k, d));
+    const set = gmSet || ((k, v) => GM_setValue(k, v));
+    const prev = loadFeedbackSamples(get);
+    const list = prev.filter((item) => !(item.id === id && (!feedbackType || item.feedback_type === feedbackType)));
+    set(FEEDBACK_KEY, list);
+    return list;
+  }
+
+  function clearFeedbackSamples(gmSet) {
+    const set = gmSet || ((k, v) => GM_setValue(k, v));
+    set(FEEDBACK_KEY, []);
+    return [];
+  }
+
+  function formatFeedbackJsonl(samples) {
+    if (!Array.isArray(samples) || samples.length === 0) return "";
+    return samples.map((s) => JSON.stringify(s)).join("\n") + "\n";
+  }
+
+  function formatFeedbackJson(samples) {
+    return JSON.stringify(Array.isArray(samples) ? samples : [], null, 2) + "\n";
   }
 
   // =========================================================================
@@ -1320,6 +1420,14 @@
       b64ToBytes,
       normalizeText,
       hashText,
+      getDimDisplayLabel,
+      buildFeedbackRecord,
+      loadFeedbackSamples,
+      upsertFeedbackSample,
+      removeFeedbackSample,
+      clearFeedbackSamples,
+      formatFeedbackJsonl,
+      formatFeedbackJson,
       computeQueuePriority,
       decideCollapsePlan,
       createPureJsEngine,
@@ -1473,6 +1581,47 @@
     try {
       sessionStorage.setItem(EXPANDED_KEY, JSON.stringify(Array.from(expandedHashes)));
     } catch { /* ignore */ }
+  }
+
+  // --- Cross-Site Local Misclassification Feedback State ---
+  const reportedFpHashes = new Set();
+  function syncReportedFpHashes() {
+    reportedFpHashes.clear();
+    const list = loadFeedbackSamples();
+    for (const s of list) {
+      if (s.feedback_type === "false_positive") reportedFpHashes.add(s.id);
+    }
+    return list;
+  }
+  syncReportedFpHashes();
+
+  let lastCopyAnnounce = "";
+  function legacyCopyText(text) {
+    const prev = document.activeElement;
+    const field = document.createElement("textarea");
+    field.value = text;
+    field.setAttribute("readonly", "");
+    field.style.cssText = "position:fixed;inset-block-start:0;opacity:0;";
+    document.body.appendChild(field);
+    field.select();
+    try {
+      return document.execCommand("copy");
+    } finally {
+      field.remove();
+      if (prev && typeof prev.focus === "function") prev.focus({ preventScroll: true });
+    }
+  }
+
+  async function writeClipboardText(text) {
+    try {
+      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+        throw new Error("clipboard unavailable");
+      }
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      return legacyCopyText(text);
+    }
   }
 
   let prefs = loadPrefs();
@@ -1676,6 +1825,24 @@
       color: var(--sf-accent);
       background: var(--sf-accent-soft);
     }
+    .sf-report-btn[data-reported="true"] {
+      border-color: rgba(22, 163, 74, 0.38);
+      color: #15803d;
+      background: rgba(22, 163, 74, 0.08);
+    }
+    @media (prefers-color-scheme: dark) {
+      .sf-report-btn[data-reported="true"] {
+        border-color: rgba(34, 197, 94, 0.42);
+        color: #86efac;
+        background: rgba(34, 197, 94, 0.14);
+      }
+    }
+    @media (max-width: 480px) {
+      .sf-collapsed-bar { gap: 6px; padding: 6px 8px 6px 10px; }
+      .sf-bar-actions { gap: 4px; }
+      .sf-bar-btn { padding: 2px 6px; font-size: 11.5px; }
+      .sf-peek-btn svg { display: none; }
+    }
 
     /* Shared Top-Layer Peek Hovercard */
     .sf-peek-card {
@@ -1736,7 +1903,99 @@
     .sf-dlg-head {
       display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px;
     }
+    .sf-dlg-head-actions {
+      display: flex; align-items: center; gap: 6px; flex-shrink: 0;
+    }
     .sf-dialog h1 { font-size: 16px; margin: 0; font-weight: 650; letter-spacing: -0.01em; }
+
+    /* Local Feedback Manager Dialog */
+    dialog.sf-feedback-dialog {
+      max-width: 620px; width: calc(100vw - 32px);
+    }
+    .sf-fb-toolbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      flex-wrap: wrap; padding-bottom: 10px; border-bottom: 1px solid var(--sf-border);
+    }
+    .sf-fb-toolbar-left {
+      display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    }
+    .sf-fb-status {
+      min-height: 18px; margin: 6px 0; font-size: 12px; color: var(--sf-text-muted);
+      line-height: 1.4;
+    }
+    .sf-fb-status[data-tone="ok"] { color: var(--sf-ok); }
+    .sf-fb-status[data-tone="err"] { color: var(--sf-err); }
+    .sf-btn-danger-confirm {
+      border-color: rgba(220, 38, 38, 0.45);
+      color: var(--sf-err);
+      background: rgba(220, 38, 38, 0.08);
+    }
+    .sf-btn-danger-confirm:hover:not(:disabled) {
+      border-color: var(--sf-err);
+      background: rgba(220, 38, 38, 0.14);
+    }
+    .sf-fb-list {
+      max-height: min(56vh, 460px); overflow-y: auto; overscroll-behavior: contain;
+      display: flex; flex-direction: column;
+    }
+    .sf-fb-item {
+      padding: 10px 2px; border-bottom: 1px solid var(--sf-border);
+    }
+    .sf-fb-item:last-child { border-bottom: 0; }
+    .sf-fb-item-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      margin-bottom: 5px;
+    }
+    .sf-fb-meta {
+      display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+      min-width: 0; flex: 1; font-size: 11.5px; color: var(--sf-text-muted);
+      font-variant-numeric: tabular-nums;
+    }
+    .sf-fb-pill {
+      display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px;
+      border: 1px solid var(--sf-border); background: var(--sf-bg);
+      font-size: 11px; font-weight: 600; line-height: 1.4; white-space: nowrap;
+    }
+    .sf-fb-pill[data-type="false_positive"] {
+      color: #b45309; border-color: rgba(217, 119, 6, 0.35); background: rgba(217, 119, 6, 0.08);
+    }
+    .sf-fb-pill[data-type="false_negative"] {
+      color: #b91c1c; border-color: rgba(220, 38, 38, 0.35); background: rgba(220, 38, 38, 0.08);
+    }
+    @media (prefers-color-scheme: dark) {
+      .sf-fb-pill[data-type="false_positive"] { color: #fcd34d; border-color: rgba(245, 158, 11, 0.35); background: rgba(245, 158, 11, 0.12); }
+      .sf-fb-pill[data-type="false_negative"] { color: #fca5a5; border-color: rgba(248, 113, 113, 0.35); background: rgba(248, 113, 113, 0.12); }
+    }
+    .sf-fb-del {
+      border: 1px solid transparent; background: transparent; color: var(--sf-text-muted);
+      border-radius: 6px; padding: 2px 7px; font: 500 11.5px/1.3 system-ui, -apple-system, sans-serif;
+      cursor: pointer; flex-shrink: 0; white-space: nowrap;
+    }
+    .sf-fb-del:hover { color: var(--sf-err); border-color: rgba(220, 38, 38, 0.3); background: rgba(220, 38, 38, 0.06); }
+    .sf-fb-del:focus-visible { outline: 2px solid var(--sf-accent); outline-offset: 1px; }
+    .sf-fb-body {
+      font-size: 13px; line-height: 1.5; color: var(--sf-text);
+      white-space: pre-wrap; word-break: break-word; cursor: pointer;
+      display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+    }
+    .sf-fb-body[data-expanded="true"] {
+      display: block; overflow: visible;
+    }
+    .sf-fb-empty {
+      padding: 28px 12px; text-align: center; color: var(--sf-text-muted); font-size: 13px;
+    }
+    .sf-fb-toast {
+      position: fixed; right: 16px; bottom: 16px; z-index: 2147483646;
+      max-width: min(340px, calc(100vw - 32px)); padding: 9px 12px; border-radius: 10px;
+      border: 1px solid var(--sf-border-strong); background: var(--sf-bg); color: var(--sf-text);
+      box-shadow: var(--sf-card-shadow);
+      font: 500 12.5px/1.4 system-ui, -apple-system, sans-serif;
+      display: flex; align-items: center; gap: 8px; cursor: pointer; box-sizing: border-box;
+    }
+    .sf-fb-toast[hidden] { display: none; }
+    .sf-fb-toast-action {
+      color: var(--sf-accent); font-weight: 600; white-space: nowrap; flex-shrink: 0;
+    }
     .sf-icon-close {
       border: 1px solid transparent; background: transparent; color: var(--sf-text-muted);
       border-radius: 7px; width: 28px; height: 28px; display: inline-flex; align-items: center; justify-content: center;
@@ -2100,7 +2359,7 @@
   }
 
   function renderStatusToast() {
-    const dlgOpen = Boolean(document.getElementById("sf-settings-dialog"));
+    const dlgOpen = Boolean(document.getElementById("sf-settings-dialog") || document.getElementById("sf-feedback-dialog"));
     const el = ensureToast();
     if (!el) return;
     clearTimeout(toastHideTimer);
@@ -2138,6 +2397,39 @@
         lastInitWasNetwork = false;
       }, 2500);
     }
+  }
+
+  // --- Unobtrusive Feedback Action Toast ---
+  let fbToastEl = null;
+  let fbToastTimer = 0;
+  let fbToastClick = null;
+
+  function showFeedbackToast(message, actionLabel = "", onAction = null, durationMs = 3500) {
+    if (!document.body) return;
+    if (!fbToastEl || !fbToastEl.isConnected) {
+      fbToastEl = document.createElement("div");
+      fbToastEl.id = "sf-feedback-toast";
+      fbToastEl.className = "sf-fb-toast";
+      fbToastEl.setAttribute("role", "status");
+      fbToastEl.setAttribute("aria-live", "polite");
+      fbToastEl.innerHTML = `<span id="sf-fb-toast-msg"></span><span id="sf-fb-toast-act" class="sf-fb-toast-action"></span>`;
+      fbToastEl.addEventListener("click", () => {
+        clearTimeout(fbToastTimer);
+        fbToastEl.hidden = true;
+        if (typeof fbToastClick === "function") fbToastClick();
+      });
+      document.body.appendChild(fbToastEl);
+    }
+    fbToastClick = onAction;
+    fbToastEl.querySelector("#sf-fb-toast-msg").textContent = message;
+    const actEl = fbToastEl.querySelector("#sf-fb-toast-act");
+    actEl.textContent = actionLabel;
+    actEl.hidden = !actionLabel;
+    fbToastEl.hidden = false;
+    clearTimeout(fbToastTimer);
+    fbToastTimer = setTimeout(() => {
+      if (fbToastEl) fbToastEl.hidden = true;
+    }, durationMs);
   }
 
   // --- Shared Top-Layer Peek Hovercard ---
@@ -2215,7 +2507,7 @@
     topDims.forEach((d) => {
       const chip = document.createElement("span");
       chip.className = "sf-peek-chip";
-      const shortLabel = DIM_LABELS_ZH[d.name].split(" / ")[0];
+      const shortLabel = getDimDisplayLabel(d.name, item.postKind, true);
       chip.textContent = `${shortLabel} ${Math.round(d.p * 100)}%`;
       dimsEl.appendChild(chip);
     });
@@ -2298,6 +2590,66 @@
     return (clone.innerText || clone.textContent || "").trim();
   }
 
+  function extractPostMeta(el) {
+    const host = location.hostname;
+    let postKind = "post";
+    let postUrl = "";
+    try {
+      if (host.includes("x.com") || host.includes("twitter.com")) {
+        const timeLink = el.querySelector('a[href*="/status/"] time');
+        const linkEl = (timeLink && timeLink.closest('a[href*="/status/"]')) || el.querySelector('a[href*="/status/"]');
+        let statusId = "";
+        if (linkEl) {
+          const href = linkEl.getAttribute("href") || "";
+          try { postUrl = new URL(href, location.origin).href; } catch { postUrl = href; }
+          const m = href.match(/\/status\/(\d+)/);
+          if (m) statusId = m[1];
+        }
+        const pathMatch = location.pathname.match(/\/status\/(\d+)/);
+        const textNode = el.querySelector('[data-testid="tweetText"]');
+        let hasReplyBanner = false;
+        if (textNode) {
+          const walker = document.createTreeWalker(el, NodeFilter.SHOW_ELEMENT);
+          let cur;
+          while ((cur = walker.nextNode())) {
+            if (cur === textNode) break;
+            if (cur.children.length > 0) continue;
+            const raw = (cur.textContent || "").trim();
+            if (!raw || raw.length > 48) continue;
+            if (/^(?:Replying to\b|回复(?:\s|@|给|$))/i.test(raw)) {
+              hasReplyBanner = true;
+              break;
+            }
+          }
+        }
+        if (pathMatch) {
+          postKind = statusId && statusId === pathMatch[1] ? "post" : "reply";
+        } else if (hasReplyBanner) {
+          postKind = "reply";
+        }
+      } else if (host.includes("v2ex.com")) {
+        if (el.matches && el.matches(".reply_content")) postKind = "reply";
+        const link = el.closest && el.closest(".cell")?.querySelector('.item_title a, a[href*="/t/"]');
+        if (link) {
+          try { postUrl = new URL(link.getAttribute("href") || "", location.origin).href; } catch { /* ignore */ }
+        }
+      } else if (host.includes("ycombinator.com")) {
+        if (el.matches && el.matches(".comment")) postKind = "reply";
+        const ageLink = el.querySelector(".age a");
+        if (ageLink) {
+          try { postUrl = new URL(ageLink.getAttribute("href") || "", location.origin).href; } catch { /* ignore */ }
+        }
+      } else {
+        const permalink = el.querySelector('a[href*="/status/"], a[href*="/answer/"], time');
+        const linkEl = permalink && permalink.tagName === "A" ? permalink : permalink && permalink.closest ? permalink.closest("a") : null;
+        if (linkEl) {
+          try { postUrl = new URL(linkEl.getAttribute("href") || "", location.origin).href; } catch { /* ignore */ }
+        }
+      }
+    } catch { /* ignore metadata extraction errors */ }
+    return { postKind, postUrl };
+  }
+
   function getTopDimIdx(scores) {
     let best = 0;
     let bestContrib = -Infinity;
@@ -2318,7 +2670,7 @@
   function updateItemBar(item) {
     const pol = computePolicyScore(item.scores, prefs.weights);
     item.topIdx = getTopDimIdx(item.scores);
-    const dimLabel = DIM_LABELS_ZH[DIM_NAMES[item.topIdx]];
+    const dimLabel = getDimDisplayLabel(DIM_NAMES[item.topIdx], item.postKind, false);
     const isDim = item.appliedMode === "dim";
     if (item.expanded) {
       item.bar.dataset.expanded = "true";
@@ -2336,6 +2688,14 @@
       item.peekBtn.hidden = false;
       item.toggleBtn.textContent = isDim ? "清晰显示" : "展开原文";
       item.toggleBtn.setAttribute("aria-expanded", "false");
+    }
+    if (item.reportBtn) {
+      const reported = reportedFpHashes.has(item.hash);
+      item.reportBtn.textContent = reported ? "已标误判" : "误判";
+      item.reportBtn.setAttribute("aria-pressed", String(reported));
+      item.reportBtn.setAttribute("aria-label", reported ? "撤销误判标记" : "标记为误判并保存样本");
+      if (reported) item.reportBtn.dataset.reported = "true";
+      else delete item.reportBtn.dataset.reported;
     }
   }
 
@@ -2356,6 +2716,12 @@
     peekBtn.setAttribute("aria-label", "悬浮速览原文");
     peekBtn.innerHTML = `${EYE_ICON_SVG}<span>速览</span>`;
 
+    const reportBtn = document.createElement("button");
+    reportBtn.type = "button";
+    reportBtn.className = "sf-bar-btn sf-report-btn";
+    reportBtn.setAttribute("aria-pressed", "false");
+    reportBtn.textContent = "误判";
+
     const toggleBtn = document.createElement("button");
     toggleBtn.type = "button";
     toggleBtn.className = "sf-bar-btn sf-toggle-btn";
@@ -2364,6 +2730,7 @@
     item.bar = bar;
     item.label = label;
     item.peekBtn = peekBtn;
+    item.reportBtn = reportBtn;
     item.toggleBtn = toggleBtn;
 
     peekBtn.addEventListener("pointerenter", () => scheduleShowPeek(item));
@@ -2374,6 +2741,47 @@
       e.stopPropagation();
       if (peekAnchorBtn === peekBtn) hidePeekNow();
       else showPeekFor(item);
+    });
+
+    reportBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (reportedFpHashes.has(item.hash)) {
+        removeFeedbackSample(item.hash, "false_positive");
+        reportedFpHashes.delete(item.hash);
+        updateItemBar(item);
+        showFeedbackToast("已撤销误判标记");
+        return;
+      }
+      const meta = extractPostMeta(item.el);
+      if (meta.postKind) item.postKind = meta.postKind;
+      if (meta.postUrl) item.postUrl = meta.postUrl;
+      const topDim = DIM_NAMES[getTopDimIdx(item.scores)];
+      const rec = buildFeedbackRecord({
+        text: item.text,
+        hash: item.hash,
+        scores: item.scores,
+        weights: prefs.weights,
+        threshold: prefs.threshold,
+        topDim,
+        feedbackType: "false_positive",
+        postKind: item.postKind,
+        site: location.hostname,
+        pageUrl: location.href,
+        postUrl: item.postUrl,
+        modelVersion: (cacheMeta && cacheMeta.version) || modelState.version || "",
+        modelSha256: (cacheMeta && cacheMeta.modelSha256) || "",
+      });
+      const res = upsertFeedbackSample(rec);
+      reportedFpHashes.add(item.hash);
+      if (!item.expanded) {
+        hidePeekNow();
+        item.expanded = true;
+        setHashExpanded(item.hash, true);
+        if (item.appliedMode === "dim") item.el.classList.remove("sf-dimmed-host");
+        else animateExpand(item);
+      }
+      updateItemBar(item);
+      showFeedbackToast(`已记录误判样本（共 ${res.total} 条）`, "查看导出", openFeedbackDialog);
     });
 
     toggleBtn.addEventListener("click", (e) => {
@@ -2393,7 +2801,7 @@
       updateItemBar(item);
     });
 
-    actions.append(peekBtn, toggleBtn);
+    actions.append(peekBtn, reportBtn, toggleBtn);
     bar.append(label, actions);
   }
 
@@ -2643,6 +3051,7 @@
     item.bar = null;
     item.label = null;
     item.peekBtn = null;
+    item.reportBtn = null;
     item.toggleBtn = null;
     item.appliedMode = "";
   }
@@ -2819,14 +3228,18 @@
     const cached = getCachedScores(h);
     if (!cached) return false;
 
+    const meta = extractPostMeta(el);
     const item = {
       el,
       text,
       hash: h,
+      postKind: meta.postKind,
+      postUrl: meta.postUrl,
       scores: cached,
       bar: null,
       label: null,
       peekBtn: null,
+      reportBtn: null,
       toggleBtn: null,
       expanded: expandedHashes.has(h),
       appliedMode: "",
@@ -2903,14 +3316,18 @@
         }
 
         if (!job.el.isConnected || processedItems.has(job.el)) continue;
+        const meta = extractPostMeta(job.el);
         const item = {
           el: job.el,
           text: job.text,
           hash: job.hash,
+          postKind: meta.postKind,
+          postUrl: meta.postUrl,
           scores,
           bar: null,
           label: null,
           peekBtn: null,
+          reportBtn: null,
           toggleBtn: null,
           expanded: expandedHashes.has(job.hash),
           appliedMode: "",
@@ -3041,10 +3458,14 @@
 
     const draftWeights = [...prefs.weights];
     let draftDisplayMode = prefs.displayMode;
+    const fbCount = syncReportedFpHashes().length;
     dlg.innerHTML = `
       <div class="sf-dlg-head">
         <h1 id="sf-dlg-title">SlopFilter 偏好设置</h1>
-        <button type="button" class="sf-icon-close" id="sf-dlg-x" aria-label="关闭设置">×</button>
+        <div class="sf-dlg-head-actions">
+          <button type="button" class="sf-btn" id="sf-open-feedback">误判样本 (${fbCount})</button>
+          <button type="button" class="sf-icon-close" id="sf-dlg-x" aria-label="关闭设置">×</button>
+        </div>
       </div>
 
       <div class="sf-status-box">
@@ -3129,6 +3550,10 @@
     statusListeners.add(updateDialogStatus);
 
     dlg.querySelector("#sf-dlg-x").addEventListener("click", () => dlg.close("cancel"));
+    dlg.querySelector("#sf-open-feedback").addEventListener("click", () => {
+      dlg.close("cancel");
+      openFeedbackDialog();
+    });
 
     const modeCollapseBtn = dlg.querySelector("#sf-mode-collapse");
     const modeDimBtn = dlg.querySelector("#sf-mode-dim");
@@ -3262,7 +3687,286 @@
     dlg.showModal();
   }
 
+  function downloadTextFile(filename, content, mimeType) {
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function buildExportFilename(ext) {
+    const d = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+    return `slop-filter-feedback-${stamp}.${ext}`;
+  }
+
+  function refreshAllBarReportStates() {
+    for (const [, item] of processedItems.entries()) {
+      if (item && item.bar) updateItemBar(item);
+    }
+  }
+
+  function formatShortTime(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "";
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function openFeedbackDialog() {
+    let dlg = document.getElementById("sf-feedback-dialog");
+    if (dlg) dlg.remove();
+    hidePeekNow();
+
+    dlg = document.createElement("dialog");
+    dlg.id = "sf-feedback-dialog";
+    dlg.className = "sf-dialog sf-feedback-dialog";
+    dlg.setAttribute("closedby", "any");
+    dlg.setAttribute("aria-labelledby", "sf-fb-title");
+
+    dlg.innerHTML = `
+      <div class="sf-dlg-head">
+        <h1 id="sf-fb-title">误判样本库 (<span id="sf-fb-count">0</span>)</h1>
+        <button type="button" class="sf-icon-close" id="sf-fb-x" aria-label="关闭样本库">×</button>
+      </div>
+      <div class="sf-fb-toolbar">
+        <div class="sf-fb-toolbar-left">
+          <button type="button" class="sf-btn sf-btn-primary" id="sf-fb-dl-jsonl" autofocus>下载 JSONL</button>
+          <button type="button" class="sf-btn" id="sf-fb-dl-json">下载 JSON</button>
+          <button type="button" class="sf-btn" id="sf-fb-copy">复制 JSONL</button>
+        </div>
+        <button type="button" class="sf-btn" id="sf-fb-clear">清空</button>
+      </div>
+      <div class="sf-fb-status" id="sf-fb-status" role="status" aria-live="polite"></div>
+      <div class="sf-fb-list" id="sf-fb-list"></div>
+    `;
+
+    const countEl = dlg.querySelector("#sf-fb-count");
+    const statusEl = dlg.querySelector("#sf-fb-status");
+    const listEl = dlg.querySelector("#sf-fb-list");
+    const dlJsonlBtn = dlg.querySelector("#sf-fb-dl-jsonl");
+    const dlJsonBtn = dlg.querySelector("#sf-fb-dl-json");
+    const copyBtn = dlg.querySelector("#sf-fb-copy");
+    const clearBtn = dlg.querySelector("#sf-fb-clear");
+    let statusTimer = 0;
+    let clearArmedTimer = 0;
+    let clearArmed = false;
+
+    function announceStatus(msg, tone = "") {
+      clearTimeout(statusTimer);
+      let finalMsg = msg;
+      if (finalMsg && finalMsg === lastCopyAnnounce) finalMsg += "\u00A0";
+      lastCopyAnnounce = msg;
+      statusEl.textContent = "";
+      statusEl.dataset.tone = tone;
+      requestAnimationFrame(() => { statusEl.textContent = finalMsg; });
+      if (finalMsg) {
+        statusTimer = setTimeout(() => {
+          statusEl.textContent = "";
+          delete statusEl.dataset.tone;
+        }, 2800);
+      }
+    }
+
+    function resetClearArm() {
+      clearTimeout(clearArmedTimer);
+      clearArmed = false;
+      clearBtn.textContent = "清空";
+      clearBtn.classList.remove("sf-btn-danger-confirm");
+    }
+
+    function renderList() {
+      const samples = syncReportedFpHashes();
+      countEl.textContent = String(samples.length);
+      dlJsonlBtn.disabled = samples.length === 0;
+      dlJsonBtn.disabled = samples.length === 0;
+      clearBtn.disabled = samples.length === 0;
+      if (samples.length === 0) resetClearArm();
+      listEl.textContent = "";
+
+      if (samples.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "sf-fb-empty";
+        empty.textContent = "暂无记录。在被误折叠的帖子栏点击「误判」，或选中漏判文本后从油猴菜单记为漏判。";
+        listEl.appendChild(empty);
+        return;
+      }
+
+      samples.forEach((s) => {
+        const row = document.createElement("div");
+        row.className = "sf-fb-item";
+
+        const head = document.createElement("div");
+        head.className = "sf-fb-item-head";
+
+        const meta = document.createElement("div");
+        meta.className = "sf-fb-meta";
+
+        const pill = document.createElement("span");
+        pill.className = "sf-fb-pill";
+        pill.dataset.type = s.feedback_type;
+        pill.textContent = s.feedback_type === "false_negative" ? "漏判" : "误杀";
+        meta.appendChild(pill);
+
+        const dimScore = s.scores && typeof s.scores[s.top_dim] === "number" ? s.scores[s.top_dim] : null;
+        const dimTxt = getDimDisplayLabel(s.top_dim, s.post_kind, true);
+        const info = document.createElement("span");
+        const parts = [];
+        parts.push(dimScore !== null ? `${dimTxt} ${dimScore.toFixed(2)}` : dimTxt);
+        if (typeof s.policy_score === "number") parts.push(`策略 ${s.policy_score.toFixed(2)}`);
+        parts.push(s.post_kind === "reply" ? "回复" : "主帖");
+        if (s.site) parts.push(s.site.replace(/^www\./, ""));
+        const ts = formatShortTime(s.created_at);
+        if (ts) parts.push(ts);
+        info.textContent = parts.join(" · ");
+        meta.appendChild(info);
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "sf-fb-del";
+        delBtn.textContent = "删除";
+        delBtn.setAttribute("aria-label", "删除此条误判样本");
+        delBtn.addEventListener("click", () => {
+          removeFeedbackSample(s.id, s.feedback_type);
+          syncReportedFpHashes();
+          refreshAllBarReportStates();
+          renderList();
+          announceStatus("已删除 1 条样本");
+        });
+
+        head.append(meta, delBtn);
+
+        const body = document.createElement("div");
+        body.className = "sf-fb-body";
+        body.textContent = s.text;
+        body.title = "点击展开或收起全文";
+        body.addEventListener("click", () => {
+          body.dataset.expanded = body.dataset.expanded === "true" ? "false" : "true";
+        });
+
+        row.append(head, body);
+        listEl.appendChild(row);
+      });
+    }
+
+    dlg.querySelector("#sf-fb-x").addEventListener("click", () => dlg.close("close"));
+
+    dlJsonlBtn.addEventListener("click", () => {
+      const samples = loadFeedbackSamples();
+      if (!samples.length) return;
+      downloadTextFile(buildExportFilename("jsonl"), formatFeedbackJsonl(samples), "application/x-ndjson;charset=utf-8");
+      announceStatus(`已导出 ${samples.length} 条 JSONL 样本`, "ok");
+    });
+
+    dlJsonBtn.addEventListener("click", () => {
+      const samples = loadFeedbackSamples();
+      if (!samples.length) return;
+      downloadTextFile(buildExportFilename("json"), formatFeedbackJson(samples), "application/json;charset=utf-8");
+      announceStatus(`已导出 ${samples.length} 条 JSON 样本`, "ok");
+    });
+
+    copyBtn.addEventListener("click", async () => {
+      const samples = loadFeedbackSamples();
+      if (!samples.length) {
+        announceStatus("暂无可复制的样本");
+        return;
+      }
+      const ok = await writeClipboardText(formatFeedbackJsonl(samples));
+      announceStatus(ok ? `已复制 ${samples.length} 条 JSONL` : "复制失败，请使用下载", ok ? "ok" : "err");
+    });
+
+    clearBtn.addEventListener("click", () => {
+      const samples = loadFeedbackSamples();
+      if (!samples.length) return;
+      if (!clearArmed) {
+        clearArmed = true;
+        clearBtn.textContent = "确认清空？";
+        clearBtn.classList.add("sf-btn-danger-confirm");
+        announceStatus("再次点击「确认清空？」将移除全部本地样本");
+        clearArmedTimer = setTimeout(resetClearArm, 4000);
+        return;
+      }
+      clearFeedbackSamples();
+      syncReportedFpHashes();
+      refreshAllBarReportStates();
+      resetClearArm();
+      renderList();
+      announceStatus("已清空本地样本库", "ok");
+    });
+
+    if (!("closedBy" in HTMLDialogElement.prototype)) {
+      const outside = (e) => {
+        const r = dlg.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      let pressedOut = false;
+      dlg.addEventListener("pointerdown", (e) => { pressedOut = outside(e); });
+      dlg.addEventListener("pointerup", (e) => { if (pressedOut && outside(e)) dlg.close("close"); });
+    }
+
+    dlg.addEventListener("close", () => {
+      clearTimeout(statusTimer);
+      clearTimeout(clearArmedTimer);
+      dlg.returnValue = "";
+      dlg.remove();
+      renderStatusToast();
+    });
+
+    renderList();
+    document.body.appendChild(dlg);
+    renderStatusToast();
+    dlg.showModal();
+  }
+
+  async function reportSelectionAsMissedNoise() {
+    const sel = window.getSelection ? window.getSelection() : null;
+    const text = sel ? sel.toString().trim() : "";
+    if (text.length < 4) {
+      showFeedbackToast("请先选中一段漏判的文本后再记录");
+      return;
+    }
+    let scores = new Array(NUM_DIMS).fill(0);
+    if (engine) {
+      try {
+        const res = engine.scoreAsync ? await engine.scoreAsync(text) : engine.score(text);
+        scores = res.scores;
+      } catch { /* fallback zero scores */ }
+    }
+    let postKind = "post";
+    if (sel && sel.anchorNode) {
+      const el = sel.anchorNode.nodeType === 1 ? sel.anchorNode : sel.anchorNode.parentElement;
+      const host = el && el.closest ? el.closest(getPostSelectors().join(", ")) : null;
+      if (host) postKind = extractPostMeta(host).postKind;
+    }
+    const rec = buildFeedbackRecord({
+      text,
+      hash: hashText(text),
+      scores,
+      weights: prefs.weights,
+      threshold: prefs.threshold,
+      topDim: DIM_NAMES[getTopDimIdx(scores)],
+      feedbackType: "false_negative",
+      postKind,
+      site: location.hostname,
+      pageUrl: location.href,
+      postUrl: location.href,
+      modelVersion: (cacheMeta && cacheMeta.version) || modelState.version || "",
+      modelSha256: (cacheMeta && cacheMeta.modelSha256) || "",
+    });
+    const res = upsertFeedbackSample(rec);
+    showFeedbackToast(`已记录漏判样本（共 ${res.total} 条）`, "查看导出", openFeedbackDialog);
+  }
+
   GM_registerMenuCommand("SlopFilter：偏好与模型设置", openSettingsDialog);
+  GM_registerMenuCommand("SlopFilter：误判样本库与导出", openFeedbackDialog);
+  GM_registerMenuCommand("SlopFilter：将选中文本记为漏判", reportSelectionAsMissedNoise);
   GM_registerMenuCommand("SlopFilter：重新拉取 Release 模型", () => initEngine(true));
 
   // Synchronous 0ms cache-only pass before MutationObserver/engine boot (prevents flicker on Back/reload)

@@ -64,6 +64,77 @@ assert.equal(T.decideCollapsePlan({ top: -300, bottom: -20 }, vh, false), "insta
 assert.equal(T.decideCollapsePlan({ top: 120, bottom: 400 }, vh, false), "animate");
 assert.equal(T.decideCollapsePlan({ top: -120, bottom: 180 }, vh, false), "animate");
 
+// 2b. Context-aware reply labeling & local feedback store round-trip
+assert.equal(typeof T.getDimDisplayLabel, "function");
+assert.ok(!T.getDimDisplayLabel("clickbait_hype", "reply", false).includes("标题党"), "reply full label must not say 标题党");
+assert.ok(!T.getDimDisplayLabel("clickbait_hype", "reply", true).includes("标题党"), "reply short label must not say 标题党");
+assert.ok(T.getDimDisplayLabel("clickbait_hype", "post", false).includes("标题党"), "post label should retain 标题党");
+assert.ok(T.getDimDisplayLabel("clickbait_hype", "post", true).includes("标题党"), "post short label should retain 标题党");
+
+const fbStore = new Map();
+const fbGet = (k, d) => (fbStore.has(k) ? fbStore.get(k) : d);
+const fbSet = (k, v) => fbStore.set(k, v);
+const sampleText = "好爸爸，让你明白了你对这个家有多重要。";
+const sampleScores = [0.0223, 0.0147, 0.5188, 0.1086, 0.0012, 0.0085, 0.0141, 0.1353];
+const r1 = T.buildFeedbackRecord({
+  text: sampleText,
+  hash: T.hashText(sampleText),
+  scores: sampleScores,
+  weights: T.DEFAULT_WEIGHTS,
+  threshold: 0.5,
+  topDim: "clickbait_hype",
+  feedbackType: "false_positive",
+  postKind: "reply",
+  site: "x.com",
+  pageUrl: "https://x.com/demo/status/123",
+  postUrl: "https://x.com/reply/status/456",
+  modelVersion: "1.0.4",
+  modelSha256: "abc123",
+});
+assert.equal(r1.feedback_type, "false_positive");
+assert.equal(r1.expected_group, "normal");
+assert.equal(r1.post_kind, "reply");
+assert.equal(r1.scores.clickbait_hype, 0.5188);
+
+const u1 = T.upsertFeedbackSample(r1, fbGet, fbSet);
+assert.equal(u1.total, 1);
+assert.equal(u1.existed, false);
+// Dedup same (id, feedback_type)
+const u2 = T.upsertFeedbackSample({ ...r1, note: "updated" }, fbGet, fbSet);
+assert.equal(u2.total, 1);
+assert.equal(u2.existed, true);
+assert.equal(u2.list[0].note, "updated");
+
+const r2 = T.buildFeedbackRecord({
+  text: "限时优惠私信领资料包！",
+  hash: T.hashText("限时优惠私信领资料包！"),
+  scores: [0.02, 0.35, 0.1, 0.02, 0, 0, 0, 0.05],
+  topDim: "promo_ad",
+  feedbackType: "false_negative",
+  postKind: "post",
+  site: "x.com",
+});
+const u3 = T.upsertFeedbackSample(r2, fbGet, fbSet);
+assert.equal(u3.total, 2);
+assert.equal(u3.list[0].feedback_type, "false_negative", "newest record must be first");
+
+const jsonl = T.formatFeedbackJsonl(T.loadFeedbackSamples(fbGet));
+const parsedJsonl = jsonl.trim().split("\n").map((ln) => JSON.parse(ln));
+assert.equal(parsedJsonl.length, 2);
+assert.equal(parsedJsonl[1].text, sampleText);
+assert.equal(parsedJsonl[1].post_kind, "reply");
+
+const parsedJson = JSON.parse(T.formatFeedbackJson(T.loadFeedbackSamples(fbGet)));
+assert.equal(parsedJson.length, 2);
+
+const afterDel = T.removeFeedbackSample(r1.id, "false_positive", fbGet, fbSet);
+assert.equal(afterDel.length, 1);
+assert.equal(afterDel[0].id, r2.id);
+
+T.clearFeedbackSamples(fbSet);
+assert.equal(T.loadFeedbackSamples(fbGet).length, 0);
+assert.equal(T.formatFeedbackJsonl([]), "");
+
 // 3. Chunked GM_xmlhttpRequest + GM_setValue cache + SHA-256 verification test
 const sfmRaw = fs.readFileSync(sfmPath);
 const wasmRaw = fs.readFileSync(wasmPath);
