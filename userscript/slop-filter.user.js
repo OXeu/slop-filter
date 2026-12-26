@@ -4,7 +4,7 @@
 // @homepageURL  https://github.com/OXeu/slop-filter
 // @downloadURL  https://github.com/OXeu/slop-filter/releases/latest/download/slop-filter.user.js
 // @updateURL    https://github.com/OXeu/slop-filter/releases/latest/download/slop-filter.user.js
-// @version      1.0.2
+// @version      1.0.3
 // @description  本地毫秒级 8 维中英文本分类（4 类干扰信号 + 4 类正常内容），按个人偏好屏蔽/忽略/保护。首次运行自动从 GitHub Release 拉取并缓存模型与 WASM（内置纯 JS 兜底引擎）。
 // @author       SlopFilter
 // @match        https://x.com/*
@@ -15,7 +15,7 @@
 // @match        https://www.weibo.com/*
 // @match        https://www.zhihu.com/*
 // @match        https://news.ycombinator.com/*
-// @run-at       document-idle
+// @run-at       document-end
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -1275,6 +1275,39 @@
     return { meta: newMeta, sfmBytes, wasmBytes, source: "network" };
   }
 
+  function computeQueuePriority(rect, vh, scrollDir, isScrolling) {
+    const safeVh = Math.max(1, vh || 900);
+    const prefetchPx = Math.max(2400, safeVh * 3);
+    const isVisible = rect.bottom > 0 && rect.top < safeVh;
+    const isBelow = rect.top >= safeVh;
+    const isAbove = rect.bottom <= 0;
+
+    if (isScrolling && scrollDir >= 0) {
+      if (isBelow && rect.top <= safeVh + prefetchPx) return [0, rect.top - safeVh];
+      if (isVisible) return [1, rect.top >= 0 ? rect.top : safeVh + Math.abs(rect.top)];
+      if (isBelow) return [2, rect.top - safeVh];
+      return [3, -rect.bottom];
+    }
+    if (isScrolling && scrollDir < 0) {
+      if (isAbove && rect.bottom >= -prefetchPx) return [0, -rect.bottom];
+      if (isVisible) return [1, Math.max(0, safeVh - rect.bottom)];
+      if (isAbove) return [2, -rect.bottom];
+      return [3, rect.top - safeVh];
+    }
+    if (isVisible) return [0, Math.max(0, rect.top)];
+    if (isBelow && rect.top <= safeVh + prefetchPx) return [1, rect.top - safeVh];
+    if (isBelow) return [2, rect.top - safeVh];
+    return [3, -rect.bottom];
+  }
+
+  function decideCollapsePlan(rect, vh, fromCache) {
+    if (fromCache || !rect) return "instant";
+    const safeVh = Math.max(1, vh || 900);
+    if (rect.bottom <= 0) return "instant_anchor";
+    if (rect.top >= safeVh) return "instant";
+    return "animate";
+  }
+
   // Test hook ONLY when running headless outside browser DOM (Node/Bun parity suite)
   if (typeof window === "undefined") {
     globalThis.__SLOP_FILTER_TEST__ = {
@@ -1287,6 +1320,8 @@
       b64ToBytes,
       normalizeText,
       hashText,
+      computeQueuePriority,
+      decideCollapsePlan,
       createPureJsEngine,
       createWasmEngine,
       loadReleaseArtifacts,
@@ -1584,6 +1619,7 @@
     }
 
     .sf-hidden { display: none !important; }
+    .sf-animating { pointer-events: none !important; }
 
     /* Collapsed / Expanded Feed Bar */
     .sf-collapsed-bar {
@@ -1592,6 +1628,26 @@
       border: 1px solid var(--sf-border); background: var(--sf-bg); color: var(--sf-text-muted);
       font: 12px/1.4 system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
       box-sizing: border-box;
+    }
+    .sf-collapsed-bar.sf-bar-enter {
+      transition: opacity 0.18s ease-out, translate 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    @starting-style {
+      .sf-collapsed-bar.sf-bar-enter {
+        opacity: 0;
+        translate: 0 -4px;
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .sf-collapsed-bar.sf-bar-enter {
+        transition: none;
+      }
+      @starting-style {
+        .sf-collapsed-bar.sf-bar-enter {
+          opacity: 1;
+          translate: none;
+        }
+      }
     }
     .sf-collapsed-bar[data-expanded="true"] {
       color: var(--sf-text);
@@ -2322,18 +2378,17 @@
 
     toggleBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      item.deferredCollapse = false;
       if (!item.expanded) {
         hidePeekNow();
         item.expanded = true;
         setHashExpanded(item.hash, true);
         if (item.appliedMode === "dim") item.el.classList.remove("sf-dimmed-host");
-        else item.el.classList.remove("sf-hidden");
+        else animateExpand(item);
       } else {
         item.expanded = false;
         setHashExpanded(item.hash, false);
         if (item.appliedMode === "dim") item.el.classList.add("sf-dimmed-host");
-        else item.el.classList.add("sf-hidden");
+        else animateCollapse(item, 0);
       }
       updateItemBar(item);
     });
@@ -2342,8 +2397,247 @@
     bar.append(label, actions);
   }
 
+  // --- Cross-Browser Collapse / Expand Animation Helpers ---
+  const ANIM_STYLE_PROPS = [
+    "boxSizing",
+    "overflow",
+    "height",
+    "minHeight",
+    "maxHeight",
+    "opacity",
+    "paddingTop",
+    "paddingBottom",
+    "marginTop",
+    "marginBottom",
+    "borderTopWidth",
+    "borderBottomWidth",
+    "transition",
+  ];
+  const COLLAPSE_EASE = "0.24s cubic-bezier(0.22, 1, 0.36, 1)";
+  const COLLAPSE_TRANSITION = [
+    `height ${COLLAPSE_EASE}`,
+    `max-height ${COLLAPSE_EASE}`,
+    `padding-top ${COLLAPSE_EASE}`,
+    `padding-bottom ${COLLAPSE_EASE}`,
+    `margin-top ${COLLAPSE_EASE}`,
+    `margin-bottom ${COLLAPSE_EASE}`,
+    `border-top-width ${COLLAPSE_EASE}`,
+    `border-bottom-width ${COLLAPSE_EASE}`,
+    "opacity 0.17s ease-out",
+  ].join(", ");
+  const EXPAND_TRANSITION = [
+    `height ${COLLAPSE_EASE}`,
+    `max-height ${COLLAPSE_EASE}`,
+    `padding-top ${COLLAPSE_EASE}`,
+    `padding-bottom ${COLLAPSE_EASE}`,
+    `margin-top ${COLLAPSE_EASE}`,
+    `margin-bottom ${COLLAPSE_EASE}`,
+    `border-top-width ${COLLAPSE_EASE}`,
+    `border-bottom-width ${COLLAPSE_EASE}`,
+    "opacity 0.20s ease-out",
+  ].join(", ");
+
+  function prefersReducedMotion() {
+    return Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  }
+
+  function canAnimateHeight(el) {
+    if (!el) return false;
+    const tag = el.tagName;
+    return tag !== "TR" && tag !== "TD" && tag !== "THEAD" && tag !== "TBODY";
+  }
+
+  function saveElStyle(item) {
+    if (item.savedStyle) return;
+    const snap = {};
+    const st = item.el.style;
+    for (const p of ANIM_STYLE_PROPS) snap[p] = st[p];
+    item.savedStyle = snap;
+  }
+
+  function restoreElStyle(item) {
+    const el = item.el;
+    if (item.savedStyle) {
+      const st = el.style;
+      for (const p of ANIM_STYLE_PROPS) st[p] = item.savedStyle[p];
+      item.savedStyle = null;
+    }
+    el.classList.remove("sf-animating");
+  }
+
+  function cancelItemAnim(item) {
+    item.animToken = (item.animToken || 0) + 1;
+    if (item.animCleanup) {
+      const fn = item.animCleanup;
+      item.animCleanup = null;
+      fn();
+    }
+    restoreElStyle(item);
+  }
+
+  function waitTransitionsDone(el, failsafeMs, onDone) {
+    const anims = typeof el.getAnimations === "function"
+      ? el.getAnimations().filter((a) => (typeof CSSTransition === "function" ? a instanceof CSSTransition : true))
+      : [];
+    if (anims.length === 0) {
+      onDone();
+      return () => {};
+    }
+    let done = false;
+    const once = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(tid);
+      onDone();
+    };
+    const tid = setTimeout(once, failsafeMs);
+    Promise.allSettled(anims.map((a) => a.finished)).then(once);
+    return () => {
+      done = true;
+      clearTimeout(tid);
+    };
+  }
+
+  function animateCollapse(item, barH = 0, preMeasuredH = null) {
+    const el = item.el;
+    const startH = preMeasuredH != null ? preMeasuredH : el.getBoundingClientRect().height;
+    const effectiveStartH = Math.max(0, startH - barH);
+    if (document.hidden || prefersReducedMotion() || !canAnimateHeight(el) || effectiveStartH < 4) {
+      cancelItemAnim(item);
+      el.classList.add("sf-hidden");
+      return;
+    }
+    cancelItemAnim(item);
+    const token = ++item.animToken;
+    saveElStyle(item);
+
+    el.classList.remove("sf-hidden");
+    el.classList.add("sf-animating");
+    const st = el.style;
+    st.transition = "none";
+    st.boxSizing = "border-box";
+    st.overflow = "hidden";
+    st.minHeight = "0px";
+    st.height = `${effectiveStartH}px`;
+    st.maxHeight = `${effectiveStartH}px`;
+    st.opacity = "1";
+
+    let stopWait = null;
+    let rafId = requestAnimationFrame(() => {
+      rafId = 0;
+      if (item.animToken !== token || !el.isConnected) return;
+      st.transition = COLLAPSE_TRANSITION;
+      st.height = "0px";
+      st.maxHeight = "0px";
+      st.paddingTop = "0px";
+      st.paddingBottom = "0px";
+      st.marginTop = "0px";
+      st.marginBottom = "0px";
+      st.borderTopWidth = "0px";
+      st.borderBottomWidth = "0px";
+      st.opacity = "0";
+
+      stopWait = waitTransitionsDone(el, 340, () => {
+        if (item.animToken !== token) return;
+        item.animCleanup = null;
+        restoreElStyle(item);
+        if (!item.expanded && item.appliedMode === "collapse") {
+          el.classList.add("sf-hidden");
+        }
+      });
+    });
+
+    item.animCleanup = () => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      if (stopWait) {
+        stopWait();
+        stopWait = null;
+      }
+    };
+  }
+
+  function animateExpand(item) {
+    const el = item.el;
+    cancelItemAnim(item);
+    if (document.hidden || prefersReducedMotion() || !canAnimateHeight(el)) {
+      el.classList.remove("sf-hidden");
+      return;
+    }
+    const token = ++item.animToken;
+    saveElStyle(item);
+
+    el.classList.remove("sf-hidden");
+    const cs = getComputedStyle(el);
+    const targetH = el.getBoundingClientRect().height;
+    const orig = {
+      paddingTop: cs.paddingTop,
+      paddingBottom: cs.paddingBottom,
+      marginTop: cs.marginTop,
+      marginBottom: cs.marginBottom,
+      borderTopWidth: cs.borderTopWidth,
+      borderBottomWidth: cs.borderBottomWidth,
+    };
+    if (targetH < 4) {
+      restoreElStyle(item);
+      return;
+    }
+
+    el.classList.add("sf-animating");
+    const st = el.style;
+    st.transition = "none";
+    st.boxSizing = "border-box";
+    st.overflow = "hidden";
+    st.minHeight = "0px";
+    st.height = "0px";
+    st.maxHeight = "0px";
+    st.paddingTop = "0px";
+    st.paddingBottom = "0px";
+    st.marginTop = "0px";
+    st.marginBottom = "0px";
+    st.borderTopWidth = "0px";
+    st.borderBottomWidth = "0px";
+    st.opacity = "0";
+
+    let stopWait = null;
+    let rafId = requestAnimationFrame(() => {
+      rafId = 0;
+      if (item.animToken !== token || !el.isConnected) return;
+      st.transition = EXPAND_TRANSITION;
+      st.height = `${targetH}px`;
+      st.maxHeight = `${targetH}px`;
+      st.paddingTop = orig.paddingTop;
+      st.paddingBottom = orig.paddingBottom;
+      st.marginTop = orig.marginTop;
+      st.marginBottom = orig.marginBottom;
+      st.borderTopWidth = orig.borderTopWidth;
+      st.borderBottomWidth = orig.borderBottomWidth;
+      st.opacity = "1";
+
+      stopWait = waitTransitionsDone(el, 340, () => {
+        if (item.animToken !== token) return;
+        item.animCleanup = null;
+        restoreElStyle(item);
+      });
+    });
+
+    item.animCleanup = () => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      if (stopWait) {
+        stopWait();
+        stopWait = null;
+      }
+    };
+  }
+
   function unmountBar(item) {
     if (peekAnchorBtn && peekAnchorBtn === item.peekBtn) hidePeekNow();
+    cancelItemAnim(item);
     item.el.classList.remove("sf-hidden", "sf-dimmed-host");
     if (item.bar) item.bar.remove();
     item.bar = null;
@@ -2351,10 +2645,10 @@
     item.peekBtn = null;
     item.toggleBtn = null;
     item.appliedMode = "";
-    item.deferredCollapse = false;
   }
 
-  function mountBarImmediate(item, mode) {
+  function mountBarImmediate(item, mode, { animate = false } = {}) {
+    cancelItemAnim(item);
     if (item.bar && item.appliedMode !== mode) {
       const keepExpanded = item.expanded;
       unmountBar(item);
@@ -2362,6 +2656,7 @@
     }
     if (!item.bar) createBarNodes(item);
     item.appliedMode = mode;
+    item.bar.classList.toggle("sf-bar-enter", Boolean(animate && !item.expanded));
 
     if (mode === "dim") {
       item.bar.classList.add("sf-dim-overlay");
@@ -2375,15 +2670,20 @@
       if (item.el.parentNode && item.bar.nextSibling !== item.el) {
         item.el.parentNode.insertBefore(item.bar, item.el);
       }
-      if (item.expanded) item.el.classList.remove("sf-hidden");
-      else item.el.classList.add("sf-hidden");
+      if (animate && !item.expanded) {
+        // Leave element visible for batched barH measurement and collapse animation
+        item.el.classList.remove("sf-hidden");
+      } else if (item.expanded) {
+        item.el.classList.remove("sf-hidden");
+      } else {
+        item.el.classList.add("sf-hidden");
+      }
     }
     updateItemBar(item);
   }
 
-  // --- Batched rAF DOM Flush with Scroll-Anchor Compensation & Anti-Yank Guard ---
-  const pendingMutations = new Set();
-  const deferredItems = new Set();
+  // --- Batched rAF DOM Flush with Eager Pre-Fold, Collapse Animation & Anchor Compensation ---
+  const pendingMutations = new Map();
   let domFlushRaf = 0;
 
   function scheduleDomFlush() {
@@ -2391,45 +2691,53 @@
     domFlushRaf = requestAnimationFrame(() => {
       domFlushRaf = 0;
       if (pendingMutations.size === 0) return;
-      const batch = Array.from(pendingMutations);
+      const batch = Array.from(pendingMutations.entries());
       pendingMutations.clear();
+      const vh = window.innerHeight || 900;
 
       // Phase 1: Batch ALL DOM reads first (zero layout thrashing)
-      const measured = batch.map((entry) => {
-        const { item, action, mode, fromCache } = entry;
+      const measured = batch.map(([item, entry]) => {
         if (!item.el.isConnected) return { item, action: "drop" };
-        if (action === "unmount") return { item, action };
-        if (mode === "dim" || item.expanded || fromCache || item.bar) {
-          return { item, action, mode, rect: null, beforeH: 0 };
+        if (entry.action === "unmount") return { item, action: "unmount" };
+        if (item.expanded || entry.fromCache || item.bar) {
+          return { item, action: "mount", mode: entry.mode, plan: "instant", beforeH: 0 };
         }
         const rect = item.el.getBoundingClientRect();
-        return { item, action, mode, rect, beforeH: rect.height };
+        const plan = entry.mode === "dim"
+          ? (rect.bottom > 0 && rect.top < vh ? "animate" : "instant")
+          : decideCollapsePlan(rect, vh, false);
+        return { item, action: "mount", mode: entry.mode, plan, beforeH: rect.height };
       });
 
       // Phase 2: Batch ALL DOM writes
+      const toAnimate = [];
       const needScrollComp = [];
       for (const m of measured) {
         if (m.action === "drop") {
+          cancelItemAnim(m.item);
           processedItems.delete(m.item.el);
-          deferredItems.delete(m.item);
           continue;
         }
         if (m.action === "unmount") {
-          deferredItems.delete(m.item);
           unmountBar(m.item);
           continue;
         }
-        // Anti-yank: if user is actively reading across a newly-scored post, defer collapse until off-screen
-        if (m.rect && m.rect.top < 0 && m.rect.bottom > 0 && !m.item.bar && !m.item.expanded) {
-          m.item.deferredCollapse = true;
-          deferredItems.add(m.item);
-          continue;
+        if (m.mode === "collapse" && m.plan === "animate") {
+          mountBarImmediate(m.item, m.mode, { animate: true });
+          toAnimate.push({ item: m.item, beforeH: m.beforeH });
+        } else {
+          mountBarImmediate(m.item, m.mode, { animate: m.mode === "dim" && m.plan === "animate" });
+          if (m.mode === "collapse" && m.plan === "instant_anchor" && m.item.bar && !m.item.expanded) {
+            needScrollComp.push({ item: m.item, beforeH: m.beforeH });
+          }
         }
-        deferredItems.delete(m.item);
-        m.item.deferredCollapse = false;
-        mountBarImmediate(m.item, m.mode);
-        if (m.rect && m.rect.bottom <= 0 && m.item.bar && !m.item.expanded) {
-          needScrollComp.push({ item: m.item, beforeH: m.beforeH });
+      }
+
+      // Phase 2.5: Batched bar height reads + start smooth collapse animations
+      if (toAnimate.length > 0) {
+        const barHeights = toAnimate.map((a) => (a.item.bar ? a.item.bar.getBoundingClientRect().height : 0));
+        for (let i = 0; i < toAnimate.length; i++) {
+          animateCollapse(toAnimate[i].item, barHeights[i], toAnimate[i].beforeH);
         }
       }
 
@@ -2448,59 +2756,50 @@
   function queueItemPolicy(item, fromCache) {
     const pol = computePolicyScore(item.scores, prefs.weights);
     if (pol >= prefs.threshold) {
-      pendingMutations.add({ item, action: "mount", mode: prefs.displayMode, fromCache });
-    } else if (item.bar || item.deferredCollapse) {
-      pendingMutations.add({ item, action: "unmount", mode: prefs.displayMode, fromCache: true });
+      const prev = pendingMutations.get(item);
+      const keepAnimated = prev && prev.action === "mount" && prev.fromCache === false;
+      pendingMutations.set(item, {
+        action: "mount",
+        mode: prefs.displayMode,
+        fromCache: keepAnimated ? false : fromCache,
+      });
+    } else if (item.bar) {
+      pendingMutations.set(item, { action: "unmount", mode: prefs.displayMode, fromCache: true });
     } else {
       return;
     }
     scheduleDomFlush();
   }
 
-  // Re-evaluate deferred collapses once scrolled out of active reading area
-  let deferCheckTimer = 0;
-  window.addEventListener("scroll", () => {
-    if (deferredItems.size === 0) return;
-    clearTimeout(deferCheckTimer);
-    deferCheckTimer = setTimeout(() => {
-      for (const item of Array.from(deferredItems)) {
-        if (!item.el.isConnected) { deferredItems.delete(item); continue; }
-        const r = item.el.getBoundingClientRect();
-        if (r.bottom <= 0 || r.top >= window.innerHeight) {
-          deferredItems.delete(item);
-          pendingMutations.add({ item, action: "mount", mode: prefs.displayMode, fromCache: false });
-        }
-      }
-      if (pendingMutations.size > 0) scheduleDomFlush();
-    }, 150);
-  }, { passive: true });
-
   function reapplyAllPolicies() {
     for (const [el, item] of processedItems.entries()) {
       if (!el.isConnected) {
+        cancelItemAnim(item);
         if (item.bar) item.bar.remove();
         processedItems.delete(el);
-        deferredItems.delete(item);
         continue;
       }
       queueItemPolicy(item, true);
     }
   }
 
-  // --- Viewport-Prioritized Async Inference Queue ---
+  // --- Direction-Aware Pre-Fold Async Inference Queue ---
   const scoreQueue = [];
   const queuedSet = new WeakSet();
-  const visibleNodes = new WeakSet();
   let drainingQueue = false;
 
-  const visObserver = typeof IntersectionObserver === "function"
-    ? new IntersectionObserver((entries) => {
-        for (const e of entries) {
-          if (e.isIntersecting) visibleNodes.add(e.target);
-          else visibleNodes.delete(e.target);
-        }
-      }, { rootMargin: "300px 0px" })
-    : null;
+  let lastScrollY = window.scrollY;
+  let scrollDir = 1;
+  let lastScrollTs = 0;
+  window.addEventListener("scroll", () => {
+    const y = window.scrollY;
+    const dy = y - lastScrollY;
+    if (Math.abs(dy) >= 4) {
+      scrollDir = dy > 0 ? 1 : -1;
+      lastScrollTs = performance.now();
+      lastScrollY = y;
+    }
+  }, { passive: true });
 
   function yieldToMain() {
     if (typeof scheduler !== "undefined" && typeof scheduler.yield === "function") {
@@ -2531,7 +2830,9 @@
       toggleBtn: null,
       expanded: expandedHashes.has(h),
       appliedMode: "",
-      deferredCollapse: false,
+      animToken: 0,
+      animCleanup: null,
+      savedStyle: null,
       topIdx: 0,
     };
     processedItems.set(el, item);
@@ -2550,7 +2851,6 @@
       return;
     }
     queuedSet.add(el);
-    if (visObserver) visObserver.observe(el);
     scoreQueue.push({ el, text, hash: h });
     drainQueue();
   }
@@ -2560,14 +2860,29 @@
     drainingQueue = true;
     try {
       while (scoreQueue.length > 0 && engine) {
-        // Prioritize in-viewport / near-viewport posts first
-        let pickIdx = 0;
-        for (let i = 0; i < scoreQueue.length; i++) {
-          if (visibleNodes.has(scoreQueue[i].el)) { pickIdx = i; break; }
+        // Prune disconnected / already-processed jobs and pick best pre-fold priority
+        const vh = window.innerHeight || 900;
+        const isScrolling = (performance.now() - lastScrollTs) < 500;
+        let pickIdx = -1;
+        let bestTier = Infinity;
+        let bestDist = Infinity;
+        for (let i = scoreQueue.length - 1; i >= 0; i--) {
+          const candidate = scoreQueue[i];
+          if (!candidate.el.isConnected || processedItems.has(candidate.el)) {
+            queuedSet.delete(candidate.el);
+            scoreQueue.splice(i, 1);
+            continue;
+          }
+          const [tier, dist] = computeQueuePriority(candidate.el.getBoundingClientRect(), vh, scrollDir, isScrolling);
+          if (tier < bestTier || (tier === bestTier && dist < bestDist)) {
+            bestTier = tier;
+            bestDist = dist;
+            pickIdx = i;
+          }
         }
+        if (pickIdx < 0) break;
         const job = scoreQueue.splice(pickIdx, 1)[0];
         queuedSet.delete(job.el);
-        if (visObserver) visObserver.unobserve(job.el);
         if (!job.el.isConnected || processedItems.has(job.el)) continue;
 
         const cached = getCachedScores(job.hash);
@@ -2599,7 +2914,9 @@
           toggleBtn: null,
           expanded: expandedHashes.has(job.hash),
           appliedMode: "",
-          deferredCollapse: false,
+          animToken: 0,
+          animCleanup: null,
+          savedStyle: null,
           topIdx: 0,
         };
         processedItems.set(job.el, item);
@@ -2952,11 +3269,38 @@
   applyCachedPass();
 
   let scanTimer = 0;
-  const observer = new MutationObserver(() => {
-    // Immediate cache-only pass so cached posts render collapsed/dimmed on the same frame
-    applyCachedPass();
-    clearTimeout(scanTimer);
-    scanTimer = setTimeout(scanPage, 80);
+  const observer = new MutationObserver((mutations) => {
+    const selectors = getPostSelectors();
+    if (selectors.length === 0) return;
+    const touched = new Set();
+    for (const m of mutations) {
+      for (let i = 0; i < m.addedNodes.length; i++) {
+        const node = m.addedNodes[i];
+        if (!node || node.nodeType !== 1) continue;
+        for (const sel of selectors) {
+          if (node.matches && node.matches(sel)) touched.add(node);
+          if (node.querySelectorAll) {
+            node.querySelectorAll(sel).forEach((el) => touched.add(el));
+          }
+          if (node.closest) {
+            const anc = node.closest(sel);
+            if (anc) touched.add(anc);
+          }
+        }
+      }
+    }
+    for (const el of touched) {
+      if (!registerOrApplyCached(el) && engine) {
+        enqueueUncached(el);
+      }
+    }
+    // Non-starving throttled full-page fallback scan
+    if (!scanTimer) {
+      scanTimer = setTimeout(() => {
+        scanTimer = 0;
+        scanPage();
+      }, 120);
+    }
   });
   observer.observe(document.documentElement, { childList: true, subtree: true });
 

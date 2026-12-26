@@ -24,12 +24,45 @@ const samplePayload = new Uint8Array(zlib.gzipSync(Buffer.from("hello slop-filte
 const inflated = Buffer.from(T.gunzipBytes(samplePayload)).toString("utf8");
 assert.equal(inflated, "hello slop-filter 你好世界!");
 
-// 2. Policy score monotonicity & hashText determinism sanity
+// 2. Policy score monotonicity, hashText determinism, pre-fold priority & collapse plan sanity
 assert.ok(T.computePolicyScore([0.9, 0, 0, 0, 0, 0, 0, 0]) > T.computePolicyScore([0.9, 0, 0, 0, 0.9, 0, 0, 0]));
 assert.equal(typeof T.hashText, "function");
 assert.equal(T.hashText("hello 你好"), T.hashText("hello 你好"));
 assert.notEqual(T.hashText("hello 你好"), T.hashText("hello 你好!"));
 assert.equal(T.hashText("test").length, 16);
+
+assert.equal(typeof T.computeQueuePriority, "function");
+assert.equal(typeof T.decideCollapsePlan, "function");
+const cmpPrio = (a, b) => (a[0] !== b[0] ? a[0] - b[0] : a[1] - b[1]);
+const vh = 900;
+// Scrolling down: incoming below-viewport < visible < deeper below < above
+const downIncoming = T.computeQueuePriority({ top: 1020, bottom: 1220 }, vh, 1, true);
+const downVisible = T.computeQueuePriority({ top: 200, bottom: 500 }, vh, 1, true);
+const downFarBelow = T.computeQueuePriority({ top: 4500, bottom: 4700 }, vh, 1, true);
+const downAbove = T.computeQueuePriority({ top: -300, bottom: -50 }, vh, 1, true);
+assert.ok(cmpPrio(downIncoming, downVisible) < 0, "scrolling down must pre-fold incoming posts before visible");
+assert.ok(cmpPrio(downVisible, downFarBelow) < 0, "visible must beat far-below");
+assert.ok(cmpPrio(downFarBelow, downAbove) < 0, "far-below must beat above when scrolling down");
+// Scrolling up: incoming above-viewport < visible < below
+const upIncoming = T.computeQueuePriority({ top: -250, bottom: -50 }, vh, -1, true);
+const upVisible = T.computeQueuePriority({ top: 200, bottom: 500 }, vh, -1, true);
+const upBelow = T.computeQueuePriority({ top: 1050, bottom: 1250 }, vh, -1, true);
+assert.ok(cmpPrio(upIncoming, upVisible) < 0, "scrolling up must pre-fold incoming above-viewport before visible");
+assert.ok(cmpPrio(upVisible, upBelow) < 0, "visible must beat below when scrolling up");
+// Stationary: visible < incoming below < far below < above
+const statVisible = T.computeQueuePriority({ top: 200, bottom: 500 }, vh, 1, false);
+const statIncoming = T.computeQueuePriority({ top: 1020, bottom: 1220 }, vh, 1, false);
+const statFarBelow = T.computeQueuePriority({ top: 4500, bottom: 4700 }, vh, 1, false);
+const statAbove = T.computeQueuePriority({ top: -300, bottom: -50 }, vh, 1, false);
+assert.ok(cmpPrio(statVisible, statIncoming) < 0, "stationary must score visible before incoming below");
+assert.ok(cmpPrio(statIncoming, statFarBelow) < 0, "stationary must pre-fold near below before far below");
+assert.ok(cmpPrio(statFarBelow, statAbove) < 0, "stationary must score far below before above");
+// Collapse plan: never defer visible or top-straddling posts
+assert.equal(T.decideCollapsePlan({ top: 120, bottom: 400 }, vh, true), "instant");
+assert.equal(T.decideCollapsePlan({ top: 950, bottom: 1200 }, vh, false), "instant");
+assert.equal(T.decideCollapsePlan({ top: -300, bottom: -20 }, vh, false), "instant_anchor");
+assert.equal(T.decideCollapsePlan({ top: 120, bottom: 400 }, vh, false), "animate");
+assert.equal(T.decideCollapsePlan({ top: -120, bottom: 180 }, vh, false), "animate");
 
 // 3. Chunked GM_xmlhttpRequest + GM_setValue cache + SHA-256 verification test
 const sfmRaw = fs.readFileSync(sfmPath);
