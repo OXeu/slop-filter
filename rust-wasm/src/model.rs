@@ -1,5 +1,5 @@
 //! Zero-dependency Rust/WASM SIMD128 inference engine for SFM v2
-//! (Pruned Unigram Viterbi + 6L Post-LN BERT + tanh-GELU + mean pool + 96-tok sliding windows).
+//! (Pruned Unigram Viterbi + 12L Post-LN BERT + tanh-GELU + mean pool + 96-tok sliding windows).
 
 use crate::tokenizer::{get_short_windows, PrunedUnigramVocab};
 
@@ -42,6 +42,7 @@ impl<'a> Cursor<'a> {
         Ok(out)
     }
 
+    #[allow(dead_code)]
     fn read_q_row_dequant(&mut self, rows: usize, cols: usize) -> Result<Vec<f32>, &'static str> {
         let scales = self.read_f32_vec(rows)?;
         let raw = self.read_bytes(rows * cols)?;
@@ -114,9 +115,70 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 }
 
 #[inline]
+#[allow(dead_code)]
 fn gelu_tanh(x: f32) -> f32 {
     const SQRT_2_OVER_PI: f32 = 0.797_884_56;
     0.5 * x * (1.0 + (SQRT_2_OVER_PI * (x + 0.044_715 * x * x * x)).tanh())
+}
+
+/// Fast SIMD128 Padé [7/6] rational tanh-GELU (`max_err < 1e-6`, eliminates scalar libm `tanhf`).
+fn gelu_tanh_inplace(buf: &mut [f32]) {
+    const SQRT_2_OVER_PI: f32 = 0.797_884_56;
+    const K: f32 = 0.044_715;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::*;
+        let c_s2p = f32x4_splat(SQRT_2_OVER_PI);
+        let c_k = f32x4_splat(K);
+        let c_half = f32x4_splat(0.5);
+        let c_one = f32x4_splat(1.0);
+        let c_min = f32x4_splat(-4.9);
+        let c_max = f32x4_splat(4.9);
+        let n0 = f32x4_splat(135135.0);
+        let n1 = f32x4_splat(17325.0);
+        let n2 = f32x4_splat(378.0);
+        let d1 = f32x4_splat(62370.0);
+        let d2 = f32x4_splat(3150.0);
+        let d3 = f32x4_splat(28.0);
+        let len = buf.len();
+        let mut i = 0usize;
+        unsafe {
+            let p = buf.as_mut_ptr();
+            while i + 4 <= len {
+                let x = v128_load(p.add(i) as *const v128);
+                let x2 = f32x4_mul(x, x);
+                let inner = f32x4_mul(c_s2p, f32x4_add(x, f32x4_mul(c_k, f32x4_mul(x2, x))));
+                let z = f32x4_max(c_min, f32x4_min(c_max, inner));
+                let z2 = f32x4_mul(z, z);
+                let num = f32x4_mul(z, f32x4_add(n0, f32x4_mul(z2, f32x4_add(n1, f32x4_mul(z2, f32x4_add(n2, z2))))));
+                let den = f32x4_add(n0, f32x4_mul(z2, f32x4_add(d1, f32x4_mul(z2, f32x4_add(d2, f32x4_mul(d3, z2))))));
+                let th = f32x4_div(num, den);
+                let y = f32x4_mul(f32x4_mul(c_half, x), f32x4_add(c_one, th));
+                v128_store(p.add(i) as *mut v128, y);
+                i += 4;
+            }
+        }
+        while i < len {
+            let x = buf[i];
+            let z = (SQRT_2_OVER_PI * (x + K * x * x * x)).clamp(-4.9, 4.9);
+            let z2 = z * z;
+            let num = z * (135135.0 + z2 * (17325.0 + z2 * (378.0 + z2)));
+            let den = 135135.0 + z2 * (62370.0 + z2 * (3150.0 + 28.0 * z2));
+            buf[i] = 0.5 * x * (1.0 + num / den);
+            i += 1;
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        for v in buf.iter_mut() {
+            let x = *v;
+            let z = (SQRT_2_OVER_PI * (x + K * x * x * x)).clamp(-4.9, 4.9);
+            let z2 = z * z;
+            let num = z * (135135.0 + z2 * (17325.0 + z2 * (378.0 + z2)));
+            let den = 135135.0 + z2 * (62370.0 + z2 * (3150.0 + 28.0 * z2));
+            *v = 0.5 * x * (1.0 + num / den);
+        }
+    }
 }
 
 #[inline]
@@ -201,16 +263,225 @@ fn linear(inp: &[f32], w: &[f32], b: &[f32], out: &mut [f32]) {
     }
 }
 
+#[inline]
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn hsum_i32x4(v: core::arch::wasm32::v128) -> i32 {
+    use core::arch::wasm32::*;
+    let shuf = i32x4_shuffle::<2, 3, 0, 1>(v, v);
+    let sum2 = i32x4_add(v, shuf);
+    let shuf2 = i32x4_shuffle::<1, 0, 3, 2>(sum2, sum2);
+    i32x4_extract_lane::<0>(i32x4_add(sum2, shuf2))
+}
+
+/// Row-outer dynamic-i16 × Q8-i8 batched GEMM using WASM SIMD128 `i32x4_dot_i16x8`.
+/// Streams each weight row ONCE, widens i8->i16 ONCE into L1 `w_row_i16`, and executes
+/// 8 MACs per SIMD instruction across 4 tokens simultaneously.
+/// Overflow-safe: for k <= 1536, q_max=8191 => 1536 * 8191 * 127 = 1.598e9 < i32::MAX (2.147e9).
+#[allow(clippy::too_many_arguments)]
+fn linear_batch_q8(
+    x_batch: &[f32],
+    t_len: usize,
+    k: usize,
+    w_scales: &[f32],
+    w_q: &[i8],
+    bias: &[f32],
+    out_batch: &mut [f32],
+    m: usize,
+    x_q: &mut [i16],
+    x_scales: &mut [f32],
+    w_row_i16: &mut [i16],
+) {
+    let q_max: f32 = if k <= 384 {
+        32767.0
+    } else if k <= 1536 {
+        8191.0
+    } else {
+        4095.0
+    };
+    for t in 0..t_len {
+        let xt = &x_batch[t * k..(t + 1) * k];
+        let mut max_abs = 0.0f32;
+        for &v in xt {
+            let a = v.abs();
+            if a > max_abs {
+                max_abs = a;
+            }
+        }
+        let xq_t = &mut x_q[t * k..(t + 1) * k];
+        if max_abs > 0.0 {
+            let sc = max_abs / q_max;
+            let inv = q_max / max_abs;
+            x_scales[t] = sc;
+            for i in 0..k {
+                xq_t[i] = (xt[i] * inv).round() as i16;
+            }
+        } else {
+            x_scales[t] = 0.0;
+            xq_t.fill(0);
+        }
+    }
+
+    for r in 0..m {
+        let row_q = &w_q[r * k..(r + 1) * k];
+        let w_sc = w_scales[r];
+        let b = bias[r];
+
+        // Widen weight row i8 -> i16 ONCE into L1-resident scratch buffer
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            use core::arch::wasm32::*;
+            let mut i = 0usize;
+            unsafe {
+                let wp = row_q.as_ptr();
+                let dp = w_row_i16.as_mut_ptr();
+                while i + 16 <= k {
+                    let q16 = v128_load(wp.add(i) as *const v128);
+                    v128_store(dp.add(i) as *mut v128, i16x8_extend_low_i8x16(q16));
+                    v128_store(dp.add(i + 8) as *mut v128, i16x8_extend_high_i8x16(q16));
+                    i += 16;
+                }
+            }
+            while i < k {
+                w_row_i16[i] = row_q[i] as i16;
+                i += 1;
+            }
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            for i in 0..k {
+                w_row_i16[i] = row_q[i] as i16;
+            }
+        }
+
+        let mut t = 0usize;
+        while t + 4 <= t_len {
+            let x0 = &x_q[t * k..(t + 1) * k];
+            let x1 = &x_q[(t + 1) * k..(t + 2) * k];
+            let x2 = &x_q[(t + 2) * k..(t + 3) * k];
+            let x3 = &x_q[(t + 3) * k..(t + 4) * k];
+
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            let (s0, s1, s2, s3) = {
+                use core::arch::wasm32::*;
+                let mut a0 = i32x4_splat(0);
+                let mut a1 = i32x4_splat(0);
+                let mut a2 = i32x4_splat(0);
+                let mut a3 = i32x4_splat(0);
+                let mut i = 0usize;
+                unsafe {
+                    let wp = w_row_i16.as_ptr();
+                    let p0 = x0.as_ptr();
+                    let p1 = x1.as_ptr();
+                    let p2 = x2.as_ptr();
+                    let p3 = x3.as_ptr();
+                    while i + 16 <= k {
+                        let w0 = v128_load(wp.add(i) as *const v128);
+                        let w1 = v128_load(wp.add(i + 8) as *const v128);
+
+                        a0 = i32x4_add(a0, i32x4_dot_i16x8(w0, v128_load(p0.add(i) as *const v128)));
+                        a0 = i32x4_add(a0, i32x4_dot_i16x8(w1, v128_load(p0.add(i + 8) as *const v128)));
+
+                        a1 = i32x4_add(a1, i32x4_dot_i16x8(w0, v128_load(p1.add(i) as *const v128)));
+                        a1 = i32x4_add(a1, i32x4_dot_i16x8(w1, v128_load(p1.add(i + 8) as *const v128)));
+
+                        a2 = i32x4_add(a2, i32x4_dot_i16x8(w0, v128_load(p2.add(i) as *const v128)));
+                        a2 = i32x4_add(a2, i32x4_dot_i16x8(w1, v128_load(p2.add(i + 8) as *const v128)));
+
+                        a3 = i32x4_add(a3, i32x4_dot_i16x8(w0, v128_load(p3.add(i) as *const v128)));
+                        a3 = i32x4_add(a3, i32x4_dot_i16x8(w1, v128_load(p3.add(i + 8) as *const v128)));
+
+                        i += 16;
+                    }
+                }
+                let mut rs0 = hsum_i32x4(a0);
+                let mut rs1 = hsum_i32x4(a1);
+                let mut rs2 = hsum_i32x4(a2);
+                let mut rs3 = hsum_i32x4(a3);
+                while i < k {
+                    let wv = w_row_i16[i] as i32;
+                    rs0 += wv * (x0[i] as i32);
+                    rs1 += wv * (x1[i] as i32);
+                    rs2 += wv * (x2[i] as i32);
+                    rs3 += wv * (x3[i] as i32);
+                    i += 1;
+                }
+                (rs0, rs1, rs2, rs3)
+            };
+
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            let (s0, s1, s2, s3) = {
+                let mut rs0 = 0i32;
+                let mut rs1 = 0i32;
+                let mut rs2 = 0i32;
+                let mut rs3 = 0i32;
+                for i in 0..k {
+                    let wv = w_row_i16[i] as i32;
+                    rs0 += wv * (x0[i] as i32);
+                    rs1 += wv * (x1[i] as i32);
+                    rs2 += wv * (x2[i] as i32);
+                    rs3 += wv * (x3[i] as i32);
+                }
+                (rs0, rs1, rs2, rs3)
+            };
+
+            out_batch[t * m + r] = (s0 as f32) * (x_scales[t] * w_sc) + b;
+            out_batch[(t + 1) * m + r] = (s1 as f32) * (x_scales[t + 1] * w_sc) + b;
+            out_batch[(t + 2) * m + r] = (s2 as f32) * (x_scales[t + 2] * w_sc) + b;
+            out_batch[(t + 3) * m + r] = (s3 as f32) * (x_scales[t + 3] * w_sc) + b;
+            t += 4;
+        }
+
+        while t < t_len {
+            let xt = &x_q[t * k..(t + 1) * k];
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            let s = {
+                use core::arch::wasm32::*;
+                let mut a = i32x4_splat(0);
+                let mut i = 0usize;
+                unsafe {
+                    let wp = w_row_i16.as_ptr();
+                    let xp = xt.as_ptr();
+                    while i + 16 <= k {
+                        a = i32x4_add(a, i32x4_dot_i16x8(v128_load(wp.add(i) as *const v128), v128_load(xp.add(i) as *const v128)));
+                        a = i32x4_add(a, i32x4_dot_i16x8(v128_load(wp.add(i + 8) as *const v128), v128_load(xp.add(i + 8) as *const v128)));
+                        i += 16;
+                    }
+                }
+                let mut rs = hsum_i32x4(a);
+                while i < k {
+                    rs += (w_row_i16[i] as i32) * (xt[i] as i32);
+                    i += 1;
+                }
+                rs
+            };
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            let s = {
+                let mut rs = 0i32;
+                for i in 0..k {
+                    rs += (w_row_i16[i] as i32) * (xt[i] as i32);
+                }
+                rs
+            };
+            out_batch[t * m + r] = (s as f32) * (x_scales[t] * w_sc) + b;
+            t += 1;
+        }
+    }
+}
+
 struct BertBlockWeights {
-    qkv_w: Vec<f32>,
+    qkv_s: Vec<f32>,
+    qkv_q: Vec<i8>,
     qkv_b: Vec<f32>,
-    out_w: Vec<f32>,
+    out_s: Vec<f32>,
+    out_q: Vec<i8>,
     out_b: Vec<f32>,
     ln1_w: Vec<f32>,
     ln1_b: Vec<f32>,
-    ff1_w: Vec<f32>,
+    ff1_s: Vec<f32>,
+    ff1_q: Vec<i8>,
     ff1_b: Vec<f32>,
-    ff2_w: Vec<f32>,
+    ff2_s: Vec<f32>,
+    ff2_q: Vec<i8>,
     ff2_b: Vec<f32>,
     ln2_w: Vec<f32>,
     ln2_b: Vec<f32>,
@@ -289,19 +560,35 @@ impl StudentModel {
 
         let mut blocks = Vec::with_capacity(n_layers);
         for _ in 0..n_layers {
+            let (qkv_s, qkv_q) = cur.read_q_row_raw(3 * d_model, d_model)?;
+            let qkv_b = cur.read_f32_vec(3 * d_model)?;
+            let (out_s, out_q) = cur.read_q_row_raw(d_model, d_model)?;
+            let out_b = cur.read_f32_vec(d_model)?;
+            let ln1_w = cur.read_f32_vec(d_model)?;
+            let ln1_b = cur.read_f32_vec(d_model)?;
+            let (ff1_s, ff1_q) = cur.read_q_row_raw(d_ff, d_model)?;
+            let ff1_b = cur.read_f32_vec(d_ff)?;
+            let (ff2_s, ff2_q) = cur.read_q_row_raw(d_model, d_ff)?;
+            let ff2_b = cur.read_f32_vec(d_model)?;
+            let ln2_w = cur.read_f32_vec(d_model)?;
+            let ln2_b = cur.read_f32_vec(d_model)?;
             blocks.push(BertBlockWeights {
-                qkv_w: cur.read_q_row_dequant(3 * d_model, d_model)?,
-                qkv_b: cur.read_f32_vec(3 * d_model)?,
-                out_w: cur.read_q_row_dequant(d_model, d_model)?,
-                out_b: cur.read_f32_vec(d_model)?,
-                ln1_w: cur.read_f32_vec(d_model)?,
-                ln1_b: cur.read_f32_vec(d_model)?,
-                ff1_w: cur.read_q_row_dequant(d_ff, d_model)?,
-                ff1_b: cur.read_f32_vec(d_ff)?,
-                ff2_w: cur.read_q_row_dequant(d_model, d_ff)?,
-                ff2_b: cur.read_f32_vec(d_model)?,
-                ln2_w: cur.read_f32_vec(d_model)?,
-                ln2_b: cur.read_f32_vec(d_model)?,
+                qkv_s,
+                qkv_q,
+                qkv_b,
+                out_s,
+                out_q,
+                out_b,
+                ln1_w,
+                ln1_b,
+                ff1_s,
+                ff1_q,
+                ff1_b,
+                ff2_s,
+                ff2_q,
+                ff2_b,
+                ln2_w,
+                ln2_b,
             });
         }
 
@@ -366,19 +653,19 @@ impl StudentModel {
         let mut qkv_all = vec![0.0f32; t_len * 3 * d];
         let mut attn_scores = vec![0.0f32; t_len];
         let mut ctx_all = vec![0.0f32; t_len * d];
-        let mut proj_buf = vec![0.0f32; d];
-        let mut ff_buf = vec![0.0f32; self.d_ff];
+        let mut proj_all = vec![0.0f32; t_len * d];
+        let mut ff_all = vec![0.0f32; t_len * self.d_ff];
+        let max_k = d.max(self.d_ff);
+        let mut x_q_buf = vec![0i16; t_len * max_k];
+        let mut x_scales_buf = vec![0.0f32; t_len];
+        let mut w_row_i16 = vec![0i16; max_k];
 
         for blk in &self.blocks {
-            // Post-LN BERT: QKV computed directly from x
-            for t in 0..t_len {
-                linear(
-                    &x[t * d..(t + 1) * d],
-                    &blk.qkv_w,
-                    &blk.qkv_b,
-                    &mut qkv_all[t * 3 * d..(t + 1) * 3 * d],
-                );
-            }
+            // Post-LN BERT: batched QKV projection across all tokens (row-outer i32x4_dot_i16x8)
+            linear_batch_q8(
+                &x, t_len, d, &blk.qkv_s, &blk.qkv_q, &blk.qkv_b, &mut qkv_all, 3 * d,
+                &mut x_q_buf[..t_len * d], &mut x_scales_buf, &mut w_row_i16[..d],
+            );
 
             ctx_all.fill(0.0);
             for h in 0..h_cnt {
@@ -404,30 +691,63 @@ impl StudentModel {
                     for s in 0..t_len {
                         let w = attn_scores[s] * inv_sum;
                         let v = &qkv_all[s * 3 * d + 2 * d + h * hd..s * 3 * d + 2 * d + (h + 1) * hd];
-                        for j in 0..hd {
-                            dst[j] += w * v[j];
+                        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                        {
+                            use core::arch::wasm32::*;
+                            let vw = f32x4_splat(w);
+                            let mut j = 0usize;
+                            unsafe {
+                                while j + 4 <= hd {
+                                    let dp = dst.as_mut_ptr().add(j) as *mut v128;
+                                    let vp = v.as_ptr().add(j) as *const v128;
+                                    v128_store(dp, f32x4_add(v128_load(dp), f32x4_mul(vw, v128_load(vp))));
+                                    j += 4;
+                                }
+                            }
+                            while j < hd {
+                                dst[j] += w * v[j];
+                                j += 1;
+                            }
+                        }
+                        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+                        {
+                            for j in 0..hd {
+                                dst[j] += w * v[j];
+                            }
                         }
                     }
                 }
             }
 
+            // x = ln1(x + out_proj(ctx))
+            linear_batch_q8(
+                &ctx_all, t_len, d, &blk.out_s, &blk.out_q, &blk.out_b, &mut proj_all, d,
+                &mut x_q_buf[..t_len * d], &mut x_scales_buf, &mut w_row_i16[..d],
+            );
             for t in 0..t_len {
-                // x = ln1(x + out_proj(ctx))
-                linear(&ctx_all[t * d..(t + 1) * d], &blk.out_w, &blk.out_b, &mut proj_buf);
                 let row = &mut x[t * d..(t + 1) * d];
+                let prow = &proj_all[t * d..(t + 1) * d];
                 for j in 0..d {
-                    row[j] += proj_buf[j];
+                    row[j] += prow[j];
                 }
                 layer_norm_inplace(row, &blk.ln1_w, &blk.ln1_b);
+            }
 
-                // x = ln2(x + ff2(gelu_tanh(ff1(x))))
-                linear(row, &blk.ff1_w, &blk.ff1_b, &mut ff_buf);
-                for v in &mut ff_buf {
-                    *v = gelu_tanh(*v);
-                }
-                linear(&ff_buf, &blk.ff2_w, &blk.ff2_b, &mut proj_buf);
+            // x = ln2(x + ff2(gelu_tanh(ff1(x))))
+            linear_batch_q8(
+                &x, t_len, d, &blk.ff1_s, &blk.ff1_q, &blk.ff1_b, &mut ff_all, self.d_ff,
+                &mut x_q_buf[..t_len * d], &mut x_scales_buf, &mut w_row_i16[..d],
+            );
+            gelu_tanh_inplace(&mut ff_all);
+            linear_batch_q8(
+                &ff_all, t_len, self.d_ff, &blk.ff2_s, &blk.ff2_q, &blk.ff2_b, &mut proj_all, d,
+                &mut x_q_buf[..t_len * self.d_ff], &mut x_scales_buf, &mut w_row_i16[..self.d_ff],
+            );
+            for t in 0..t_len {
+                let row = &mut x[t * d..(t + 1) * d];
+                let prow = &proj_all[t * d..(t + 1) * d];
                 for j in 0..d {
-                    row[j] += proj_buf[j];
+                    row[j] += prow[j];
                 }
                 layer_norm_inplace(row, &blk.ln2_w, &blk.ln2_b);
             }

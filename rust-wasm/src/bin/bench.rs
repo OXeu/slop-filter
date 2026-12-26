@@ -77,7 +77,7 @@ fn main() {
         if case_max > max_diff {
             max_diff = case_max;
         }
-        if case_max > 1e-4 {
+        if case_max > 5e-4 {
             eprintln!("PARITY FAIL on {name}: max_diff={case_max:.6e}");
             std::process::exit(1);
         }

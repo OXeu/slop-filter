@@ -4,7 +4,7 @@
 // @homepageURL  https://github.com/OXeu/slop-filter
 // @downloadURL  https://github.com/OXeu/slop-filter/releases/latest/download/slop-filter.user.js
 // @updateURL    https://github.com/OXeu/slop-filter/releases/latest/download/slop-filter.user.js
-// @version      1.0.1
+// @version      1.0.2
 // @description  本地毫秒级 8 维中英文本分类（4 类干扰信号 + 4 类正常内容），按个人偏好屏蔽/忽略/保护。首次运行自动从 GitHub Release 拉取并缓存模型与 WASM（内置纯 JS 兜底引擎）。
 // @author       SlopFilter
 // @match        https://x.com/*
@@ -612,6 +612,51 @@
     }
   }
 
+  function linearBatchQ8(xBatch, tLen, k, wScales, wQ, bias, outBatch, m) {
+    for (let r = 0; r < m; r++) {
+      const rowOff = r * k;
+      const sc = wScales[r];
+      const b = bias[r];
+      let t = 0;
+      for (; t + 4 <= tLen; t += 4) {
+        const xb0 = t * k, xb1 = (t + 1) * k, xb2 = (t + 2) * k, xb3 = (t + 3) * k;
+        let s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        let i = 0;
+        for (; i + 4 <= k; i += 4) {
+          const w0 = wQ[rowOff + i], w1 = wQ[rowOff + i + 1], w2 = wQ[rowOff + i + 2], w3 = wQ[rowOff + i + 3];
+          s0 += xBatch[xb0 + i] * w0 + xBatch[xb0 + i + 1] * w1 + xBatch[xb0 + i + 2] * w2 + xBatch[xb0 + i + 3] * w3;
+          s1 += xBatch[xb1 + i] * w0 + xBatch[xb1 + i + 1] * w1 + xBatch[xb1 + i + 2] * w2 + xBatch[xb1 + i + 3] * w3;
+          s2 += xBatch[xb2 + i] * w0 + xBatch[xb2 + i + 1] * w1 + xBatch[xb2 + i + 2] * w2 + xBatch[xb2 + i + 3] * w3;
+          s3 += xBatch[xb3 + i] * w0 + xBatch[xb3 + i + 1] * w1 + xBatch[xb3 + i + 2] * w2 + xBatch[xb3 + i + 3] * w3;
+        }
+        for (; i < k; i++) {
+          const wv = wQ[rowOff + i];
+          s0 += xBatch[xb0 + i] * wv;
+          s1 += xBatch[xb1 + i] * wv;
+          s2 += xBatch[xb2 + i] * wv;
+          s3 += xBatch[xb3 + i] * wv;
+        }
+        outBatch[t * m + r] = s0 * sc + b;
+        outBatch[(t + 1) * m + r] = s1 * sc + b;
+        outBatch[(t + 2) * m + r] = s2 * sc + b;
+        outBatch[(t + 3) * m + r] = s3 * sc + b;
+      }
+      for (; t < tLen; t++) {
+        const xb = t * k;
+        let s = 0.0;
+        let i = 0;
+        for (; i + 4 <= k; i += 4) {
+          s += xBatch[xb + i] * wQ[rowOff + i]
+             + xBatch[xb + i + 1] * wQ[rowOff + i + 1]
+             + xBatch[xb + i + 2] * wQ[rowOff + i + 2]
+             + xBatch[xb + i + 3] * wQ[rowOff + i + 3];
+        }
+        for (; i < k; i++) s += xBatch[xb + i] * wQ[rowOff + i];
+        outBatch[t * m + r] = s * sc + b;
+      }
+    }
+  }
+
   function createPureJsEngine(sfmBytes) {
     const u8 = sfmBytes instanceof Uint8Array ? sfmBytes : new Uint8Array(sfmBytes);
     const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
@@ -634,33 +679,37 @@
       for (let i = 0; i < cnt; i++) { out[i] = dv.getFloat32(p, true); p += 4; }
       return out;
     };
-    const readQRow = (rows, cols) => {
+    const readQRowRaw = (rows, cols) => {
       const scales = readF32(rows);
-      const out = new Float32Array(rows * cols);
-      for (let r = 0; r < rows; r++) {
-        const sc = scales[r];
-        const base = r * cols;
-        for (let c = 0; c < cols; c++) {
-          const iv = (u8[p++] << 24) >> 24;
-          out[base + c] = iv * sc;
-        }
-      }
-      return out;
+      const qLen = rows * cols;
+      const q = new Int8Array(u8.buffer, u8.byteOffset + p, qLen).slice();
+      p += qLen;
+      return { s: scales, q };
     };
 
     const calScale = readF32(numDims), calBias = readF32(numDims);
     const posEmb = readF32(maxSeqLen * dModel);
     const embLnW = readF32(dModel), embLnB = readF32(dModel);
-    const wordEmb = readQRow(vocabSize, dModel);
+    const wordEmb = readQRowRaw(vocabSize, dModel);
     const blocks = [];
     for (let l = 0; l < nLayers; l++) {
+      const qkv = readQRowRaw(3 * dModel, dModel);
+      const qkvb = readF32(3 * dModel);
+      const out = readQRowRaw(dModel, dModel);
+      const outb = readF32(dModel);
+      const ln1w = readF32(dModel), ln1b = readF32(dModel);
+      const ff1 = readQRowRaw(dFf, dModel);
+      const ff1b = readF32(dFf);
+      const ff2 = readQRowRaw(dModel, dFf);
+      const ff2b = readF32(dModel);
+      const ln2w = readF32(dModel), ln2b = readF32(dModel);
       blocks.push({
-        qkvw: readQRow(3 * dModel, dModel), qkvb: readF32(3 * dModel),
-        outw: readQRow(dModel, dModel), outb: readF32(dModel),
-        ln1w: readF32(dModel), ln1b: readF32(dModel),
-        ff1w: readQRow(dFf, dModel), ff1b: readF32(dFf),
-        ff2w: readQRow(dModel, dFf), ff2b: readF32(dModel),
-        ln2w: readF32(dModel), ln2b: readF32(dModel),
+        qkvs: qkv.s, qkvq: qkv.q, qkvb,
+        outs: out.s, outq: out.q, outb,
+        ln1w, ln1b,
+        ff1s: ff1.s, ff1q: ff1.q, ff1b,
+        ff2s: ff2.s, ff2q: ff2.q, ff2b,
+        ln2w, ln2b,
       });
     }
     const headLnW = readF32(dModel), headLnB = readF32(dModel);
@@ -670,6 +719,21 @@
     const hd = dModel / nHeads;
     const invSqrtHd = 1.0 / Math.sqrt(hd);
     const useEvGate = (flags & 1) !== 0;
+
+    // Reusable scratch buffers across windows and layers (zero GC churn)
+    let capT = 0;
+    let xBuf, qkvBuf, attnScBuf, ctxBuf, projBuf, ffBuf;
+    const ensureScratch = (tLen) => {
+      if (tLen <= capT) return;
+      capT = tLen;
+      xBuf = new Float32Array(capT * dModel);
+      qkvBuf = new Float32Array(capT * 3 * dModel);
+      attnScBuf = new Float32Array(capT);
+      ctxBuf = new Float32Array(capT * dModel);
+      projBuf = new Float32Array(capT * dModel);
+      ffBuf = new Float32Array(capT * dFf);
+    };
+    const pooled = new Float32Array(dModel);
 
     return {
       backend: "pure-js",
@@ -682,24 +746,26 @@
 
         const scoreWindow = (ids) => {
           const tLen = ids.length;
-          const x = new Float32Array(tLen * dModel);
+          ensureScratch(tLen);
+          const x = xBuf.subarray(0, tLen * dModel);
+          const qkvAll = qkvBuf.subarray(0, tLen * 3 * dModel);
+          const attnSc = attnScBuf.subarray(0, tLen);
+          const ctxAll = ctxBuf.subarray(0, tLen * dModel);
+          const projAll = projBuf.subarray(0, tLen * dModel);
+          const ffAll = ffBuf.subarray(0, tLen * dFf);
+
           for (let t = 0; t < tLen; t++) {
-            const wb = ids[t] * dModel;
+            const tid = ids[t];
+            const wsc = wordEmb.s[tid];
+            const wb = tid * dModel;
             const pb = t * dModel;
             const row = x.subarray(t * dModel, (t + 1) * dModel);
-            for (let j = 0; j < dModel; j++) row[j] = wordEmb[wb + j] + posEmb[pb + j];
+            for (let j = 0; j < dModel; j++) row[j] = wordEmb.q[wb + j] * wsc + posEmb[pb + j];
             layerNormInplace(row, embLnW, embLnB);
           }
-          const qkvAll = new Float32Array(tLen * 3 * dModel);
-          const attnSc = new Float32Array(tLen);
-          const ctxAll = new Float32Array(tLen * dModel);
-          const proj = new Float32Array(dModel);
-          const ffBuf = new Float32Array(dFf);
 
           for (const blk of blocks) {
-            for (let t = 0; t < tLen; t++) {
-              linear(x.subarray(t * dModel, (t + 1) * dModel), blk.qkvw, blk.qkvb, qkvAll.subarray(t * 3 * dModel, (t + 1) * 3 * dModel));
-            }
+            linearBatchQ8(x, tLen, dModel, blk.qkvs, blk.qkvq, blk.qkvb, qkvAll, 3 * dModel);
             ctxAll.fill(0);
             for (let h = 0; h < nHeads; h++) {
               for (let t = 0; t < tLen; t++) {
@@ -715,28 +781,35 @@
                 }
                 let sumE = 0;
                 for (let s = 0; s < tLen; s++) { const e = Math.exp(attnSc[s] - maxS); attnSc[s] = e; sumE += e; }
+                const invSum = 1.0 / sumE;
                 const dstBase = t * dModel + h * hd;
                 for (let s = 0; s < tLen; s++) {
-                  const w = attnSc[s] / sumE;
+                  const w = attnSc[s] * invSum;
                   const vBase = s * 3 * dModel + 2 * dModel + h * hd;
                   for (let j = 0; j < hd; j++) ctxAll[dstBase + j] += w * qkvAll[vBase + j];
                 }
               }
             }
+            linearBatchQ8(ctxAll, tLen, dModel, blk.outs, blk.outq, blk.outb, projAll, dModel);
             for (let t = 0; t < tLen; t++) {
-              linear(ctxAll.subarray(t * dModel, (t + 1) * dModel), blk.outw, blk.outb, proj);
               const row = x.subarray(t * dModel, (t + 1) * dModel);
-              for (let j = 0; j < dModel; j++) row[j] += proj[j];
+              const rb = t * dModel;
+              for (let j = 0; j < dModel; j++) row[j] += projAll[rb + j];
               layerNormInplace(row, blk.ln1w, blk.ln1b);
-              linear(row, blk.ff1w, blk.ff1b, ffBuf);
-              for (let j = 0; j < dFf; j++) ffBuf[j] = geluTanh(ffBuf[j]);
-              linear(ffBuf, blk.ff2w, blk.ff2b, proj);
-              for (let j = 0; j < dModel; j++) row[j] += proj[j];
+            }
+            linearBatchQ8(x, tLen, dModel, blk.ff1s, blk.ff1q, blk.ff1b, ffAll, dFf);
+            const ffLen = tLen * dFf;
+            for (let j = 0; j < ffLen; j++) ffAll[j] = geluTanh(ffAll[j]);
+            linearBatchQ8(ffAll, tLen, dFf, blk.ff2s, blk.ff2q, blk.ff2b, projAll, dModel);
+            for (let t = 0; t < tLen; t++) {
+              const row = x.subarray(t * dModel, (t + 1) * dModel);
+              const rb = t * dModel;
+              for (let j = 0; j < dModel; j++) row[j] += projAll[rb + j];
               layerNormInplace(row, blk.ln2w, blk.ln2b);
             }
           }
 
-          const pooled = new Float32Array(dModel);
+          pooled.fill(0);
           for (let t = 0; t < tLen; t++) {
             const rb = t * dModel;
             for (let j = 0; j < dModel; j++) pooled[j] += x[rb + j];
@@ -774,6 +847,210 @@
         return { scores, tokLen: rawLen };
       },
     };
+  }
+
+  // Deterministic 64-bit FNV-1a hash (returned as 16-char hex string)
+  function hashText(text) {
+    let h1 = 0x811c9dc5 >>> 0;
+    let h2 = 0xcbf29ce4 >>> 0;
+    for (let i = 0; i < text.length; i++) {
+      const c = text.charCodeAt(i);
+      h1 ^= c;
+      h1 = Math.imul(h1, 0x01000193) >>> 0;
+      h2 ^= (c + (i & 255));
+      h2 = Math.imul(h2, 0x01000193) >>> 0;
+    }
+    return h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
+  }
+
+  async function gunzipAsync(src) {
+    const u8 = src instanceof Uint8Array ? src : new Uint8Array(src);
+    if (typeof DecompressionStream === "function" && typeof Response === "function") {
+      try {
+        const ds = new DecompressionStream("gzip");
+        const writer = ds.writable.getWriter();
+        writer.write(u8);
+        writer.close();
+        const buf = await new Response(ds.readable).arrayBuffer();
+        return new Uint8Array(buf);
+      } catch {
+        // Fallback to Pure-JS gunzip if stream fails
+      }
+    }
+    return gunzipBytes(u8);
+  }
+
+  // Per-origin IndexedDB binary cache for ~15ms warm startups (no Base64/gunzip overhead)
+  const IDB_NAME = "slop_filter_bin_v1";
+  const IDB_STORE = "artifacts";
+  const IDB_KEY = "current";
+
+  function openArtifactDb() {
+    if (typeof indexedDB === "undefined") return Promise.resolve(null);
+    return new Promise((resolve) => {
+      try {
+        const req = indexedDB.open(IDB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(IDB_STORE)) db.createObjectStore(IDB_STORE);
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+
+  async function idbGetArtifacts() {
+    const db = await openArtifactDb();
+    if (!db) return null;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(IDB_STORE, "readonly");
+        const req = tx.objectStore(IDB_STORE).get(IDB_KEY);
+        req.onsuccess = () => { db.close(); resolve(req.result || null); };
+        req.onerror = () => { db.close(); resolve(null); };
+      } catch {
+        try { db.close(); } catch { /* ignore */ }
+        resolve(null);
+      }
+    });
+  }
+
+  async function idbPutArtifacts(entry) {
+    const db = await openArtifactDb();
+    if (!db) return;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(IDB_STORE, "readwrite");
+        tx.objectStore(IDB_STORE).put(entry, IDB_KEY);
+        tx.oncomplete = () => { db.close(); resolve(); };
+        tx.onerror = () => { db.close(); resolve(); };
+      } catch {
+        try { db.close(); } catch { /* ignore */ }
+        resolve();
+      }
+    });
+  }
+
+  // Inline Blob Web Worker running WASM off the main thread
+  function createWorkerEngine(wasmBytes, sfmBytes) {
+    if (typeof Worker !== "function" || typeof Blob !== "function" || typeof URL === "undefined" || !URL.createObjectURL) {
+      return Promise.reject(new Error("Web Worker unavailable"));
+    }
+    const workerSrc = `
+      "use strict";
+      let ex = null, outPtr = 0, numDims = 8, enc = new TextEncoder();
+      self.onmessage = (e) => {
+        const msg = e.data;
+        if (msg.type === "init") {
+          try {
+            const mod = new WebAssembly.Module(msg.wasmBuf);
+            const inst = new WebAssembly.Instance(mod, {});
+            ex = inst.exports;
+            const sfm = new Uint8Array(msg.sfmBuf);
+            const mPtr = ex.alloc(sfm.length);
+            new Uint8Array(ex.memory.buffer, mPtr, sfm.length).set(sfm);
+            const rc = ex.init_model(mPtr, sfm.length);
+            ex.dealloc(mPtr, sfm.length);
+            if (rc !== 0) throw new Error("WASM init_model failed: " + rc);
+            const infoPtr = ex.alloc(10 * 4);
+            ex.get_model_info(infoPtr);
+            const infoArr = new Uint32Array(ex.memory.buffer, infoPtr, 10).slice();
+            ex.dealloc(infoPtr, 10 * 4);
+            numDims = infoArr[7];
+            outPtr = ex.alloc((numDims + 1) * 4);
+            self.postMessage({ type: "ready", info: {
+              vocabSize: infoArr[0], dModel: infoArr[1], nLayers: infoArr[2], nHeads: infoArr[3],
+              dFf: infoArr[4], maxSeqLen: infoArr[5], windowSize: infoArr[6], numDims,
+              windowStride: infoArr[8], useEvGate: infoArr[9] === 1,
+            }});
+          } catch (err) {
+            self.postMessage({ type: "init_error", error: String(err && err.message || err) });
+          }
+          return;
+        }
+        if (msg.type === "score") {
+          try {
+            const b = enc.encode(msg.text);
+            const tPtr = b.length ? ex.alloc(b.length) : 0;
+            if (b.length) new Uint8Array(ex.memory.buffer, tPtr, b.length).set(b);
+            const rc = ex.score_utf8(tPtr, b.length, outPtr);
+            if (tPtr) ex.dealloc(tPtr, b.length);
+            if (rc !== 0) throw new Error("WASM score_utf8 failed: " + rc);
+            const out = new Float32Array(ex.memory.buffer, outPtr, numDims + 1);
+            const scores = new Array(numDims);
+            for (let i = 0; i < numDims; i++) scores[i] = out[i];
+            self.postMessage({ type: "score_ok", id: msg.id, scores, tokLen: Math.round(out[numDims]) });
+          } catch (err) {
+            self.postMessage({ type: "score_err", id: msg.id, error: String(err && err.message || err) });
+          }
+        }
+      };
+    `;
+    const blobUrl = URL.createObjectURL(new Blob([workerSrc], { type: "text/javascript" }));
+    return new Promise((resolve, reject) => {
+      let worker;
+      let settled = false;
+      let nextId = 1;
+      const pending = new Map();
+      try {
+        worker = new Worker(blobUrl);
+      } catch (err) {
+        URL.revokeObjectURL(blobUrl);
+        return reject(err);
+      }
+      const failInit = (err) => {
+        if (settled) return;
+        settled = true;
+        try { worker.terminate(); } catch { /* ignore */ }
+        URL.revokeObjectURL(blobUrl);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      };
+      worker.onerror = (ev) => {
+        if (!settled) failInit(ev && ev.message ? ev.message : "Worker CSP/load error");
+        else {
+          for (const [, p] of pending) p.reject(new Error("Worker crashed"));
+          pending.clear();
+        }
+      };
+      worker.onmessage = (e) => {
+        const msg = e.data;
+        if (msg.type === "ready") {
+          settled = true;
+          URL.revokeObjectURL(blobUrl);
+          resolve({
+            backend: "wasm-worker",
+            isWorker: true,
+            info: msg.info,
+            scoreAsync(text) {
+              return new Promise((res, rej) => {
+                const id = nextId++;
+                pending.set(id, { resolve: res, reject: rej });
+                worker.postMessage({ type: "score", id, text });
+              });
+            },
+            terminate() {
+              try { worker.terminate(); } catch { /* ignore */ }
+              for (const [, p] of pending) p.reject(new Error("Worker terminated"));
+              pending.clear();
+            },
+          });
+        } else if (msg.type === "init_error") {
+          failInit(msg.error);
+        } else if (msg.type === "score_ok") {
+          const p = pending.get(msg.id);
+          if (p) { pending.delete(msg.id); p.resolve({ scores: msg.scores, tokLen: msg.tokLen }); }
+        } else if (msg.type === "score_err") {
+          const p = pending.get(msg.id);
+          if (p) { pending.delete(msg.id); p.reject(new Error(msg.error)); }
+        }
+      };
+      const wasmCopy = wasmBytes.slice().buffer;
+      const sfmCopy = sfmBytes.slice().buffer;
+      worker.postMessage({ type: "init", wasmBuf: wasmCopy, sfmBuf: sfmCopy }, [wasmCopy, sfmCopy]);
+    });
   }
 
   // =========================================================================
@@ -883,13 +1160,43 @@
     const emit = typeof opts.onProgress === "function" ? opts.onProgress : () => {};
 
     const meta = gmGet(CACHE_META_KEY, null);
+    if (!forceRefresh && meta && typeof indexedDB !== "undefined") {
+      const idbHit = await idbGetArtifacts();
+      if (
+        idbHit &&
+        idbHit.modelSha256 === meta.modelSha256 &&
+        idbHit.wasmSha256 === meta.wasmSha256 &&
+        idbHit.sfmBuf &&
+        idbHit.wasmBuf
+      ) {
+        emit({ phase: "cache_hit", loaded: idbHit.sfmBuf.byteLength, total: idbHit.sfmBuf.byteLength, version: meta.version || "" });
+        emit({ phase: "initializing", loaded: 0, total: 0, version: meta.version || "" });
+        return {
+          meta,
+          sfmBytes: new Uint8Array(idbHit.sfmBuf),
+          wasmBytes: new Uint8Array(idbHit.wasmBuf),
+          source: "cache",
+        };
+      }
+    }
+
     let modelGz = !forceRefresh ? loadChunked(MODEL_CHUNK_PREFIX, gmGet) : null;
     let wasmGz = !forceRefresh ? loadChunked(WASM_CHUNK_PREFIX, gmGet) : null;
 
     if (!forceRefresh && meta && modelGz && wasmGz) {
       emit({ phase: "cache_hit", loaded: modelGz.length, total: modelGz.length, version: meta.version || "" });
       emit({ phase: "initializing", loaded: 0, total: 0, version: meta.version || "" });
-      return { meta, sfmBytes: gunzipBytes(modelGz), wasmBytes: gunzipBytes(wasmGz), source: "cache" };
+      const [sfmBytes, wasmBytes] = await Promise.all([gunzipAsync(modelGz), gunzipAsync(wasmGz)]);
+      if (typeof indexedDB !== "undefined") {
+        idbPutArtifacts({
+          modelSha256: meta.modelSha256,
+          wasmSha256: meta.wasmSha256,
+          version: meta.version || "",
+          sfmBuf: sfmBytes.slice().buffer,
+          wasmBuf: wasmBytes.slice().buffer,
+        }).catch(() => {});
+      }
+      return { meta, sfmBytes, wasmBytes, source: "cache" };
     }
 
     emit({ phase: "checking", loaded: 0, total: 0 });
@@ -955,7 +1262,17 @@
     };
     gmSet(CACHE_META_KEY, newMeta);
     emit({ phase: "initializing", loaded: 0, total: 0, version: ver });
-    return { meta: newMeta, sfmBytes: gunzipBytes(modelGz), wasmBytes: gunzipBytes(wasmGz), source: "network" };
+    const [sfmBytes, wasmBytes] = await Promise.all([gunzipAsync(modelGz), gunzipAsync(wasmGz)]);
+    if (typeof indexedDB !== "undefined") {
+      idbPutArtifacts({
+        modelSha256: newMeta.modelSha256,
+        wasmSha256: newMeta.wasmSha256,
+        version: ver,
+        sfmBuf: sfmBytes.slice().buffer,
+        wasmBuf: wasmBytes.slice().buffer,
+      }).catch(() => {});
+    }
+    return { meta: newMeta, sfmBytes, wasmBytes, source: "network" };
   }
 
   // Test hook ONLY when running headless outside browser DOM (Node/Bun parity suite)
@@ -969,6 +1286,7 @@
       bytesToB64,
       b64ToBytes,
       normalizeText,
+      hashText,
       createPureJsEngine,
       createWasmEngine,
       loadReleaseArtifacts,
@@ -983,6 +1301,7 @@
     threshold: 0.6,
     weights: [...DEFAULT_WEIGHTS],
     manifestUrl: DEFAULT_MANIFEST_URL,
+    displayMode: "collapse", // "collapse" | "dim"
   };
   const ACTIVE_PHASES = new Set([
     "checking",
@@ -1012,6 +1331,7 @@
   }
 
   function formatBackendLabel(backend) {
+    if (backend === "wasm-worker") return "WASM Worker";
     if (backend === "wasm-simd128") return "WASM 加速";
     if (backend === "pure-js") return "纯 JS 引擎";
     return backend || "未加载";
@@ -1032,15 +1352,98 @@
           typeof saved.manifestUrl === "string" && saved.manifestUrl.trim()
             ? saved.manifestUrl.trim()
             : DEFAULT_MANIFEST_URL,
+        displayMode: saved.displayMode === "dim" ? "dim" : "collapse",
       };
     } catch {
       return { ...DEFAULT_PREFS, weights: [...DEFAULT_WEIGHTS] };
     }
   }
 
+  // --- Persistent Score LRU Cache (localStorage, synchronous <1ms at startup) ---
+  const SCORE_CACHE_KEY = "sf_score_cache_v1";
+  const SCORE_CACHE_MAX = 2000;
+  let scoreCacheSha = "";
+  let scoreCacheMap = new Map();
+  let scoreCacheSaveTimer = 0;
+
+  function loadScoreCache(expectedSha) {
+    scoreCacheSha = expectedSha || "";
+    scoreCacheMap = new Map();
+    if (!scoreCacheSha) return;
+    try {
+      const raw = localStorage.getItem(SCORE_CACHE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!parsed || parsed.sha !== scoreCacheSha || !Array.isArray(parsed.entries)) return;
+      for (const pair of parsed.entries) {
+        if (Array.isArray(pair) && typeof pair[0] === "string" && Array.isArray(pair[1]) && pair[1].length === NUM_DIMS) {
+          scoreCacheMap.set(pair[0], pair[1]);
+        }
+      }
+    } catch { /* ignore storage errors */ }
+  }
+
+  function scheduleSaveScoreCache() {
+    clearTimeout(scoreCacheSaveTimer);
+    scoreCacheSaveTimer = setTimeout(() => {
+      if (!scoreCacheSha) return;
+      try {
+        const entries = Array.from(scoreCacheMap.entries()).slice(-SCORE_CACHE_MAX);
+        localStorage.setItem(SCORE_CACHE_KEY, JSON.stringify({ sha: scoreCacheSha, entries }));
+      } catch { /* quota exceeded or private browsing */ }
+    }, 600);
+  }
+
+  function getCachedScores(h) {
+    const q = scoreCacheMap.get(h);
+    if (!q) return null;
+    // Touch LRU order
+    scoreCacheMap.delete(h);
+    scoreCacheMap.set(h, q);
+    return q.map((v) => v / 1000);
+  }
+
+  function setCachedScores(h, scores) {
+    if (!scoreCacheSha) return;
+    const q = scores.map((v) => Math.max(0, Math.min(1000, Math.round(v * 1000))));
+    if (scoreCacheMap.has(h)) scoreCacheMap.delete(h);
+    scoreCacheMap.set(h, q);
+    while (scoreCacheMap.size > SCORE_CACHE_MAX) {
+      const oldest = scoreCacheMap.keys().next().value;
+      scoreCacheMap.delete(oldest);
+    }
+    scheduleSaveScoreCache();
+  }
+
+  // --- Per-tab Manually Expanded Memory (sessionStorage) ---
+  const EXPANDED_KEY = "sf_expanded_v1";
+  const EXPANDED_MAX = 500;
+  const expandedHashes = new Set();
+  try {
+    const raw = sessionStorage.getItem(EXPANDED_KEY);
+    if (raw) {
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr)) arr.slice(-EXPANDED_MAX).forEach((h) => expandedHashes.add(String(h)));
+    }
+  } catch { /* ignore */ }
+
+  function setHashExpanded(h, expanded) {
+    if (!h) return;
+    if (expanded) expandedHashes.add(h);
+    else expandedHashes.delete(h);
+    while (expandedHashes.size > EXPANDED_MAX) {
+      const first = expandedHashes.values().next().value;
+      expandedHashes.delete(first);
+    }
+    try {
+      sessionStorage.setItem(EXPANDED_KEY, JSON.stringify(Array.from(expandedHashes)));
+    } catch { /* ignore */ }
+  }
+
   let prefs = loadPrefs();
   let engine = null;
   let cacheMeta = GM_getValue(CACHE_META_KEY, null);
+  loadScoreCache(cacheMeta && cacheMeta.modelSha256);
   let activeInitPromise = null;
   let toastHideTimer = 0;
   let toastDismissed = false;
@@ -1566,6 +1969,44 @@
       padding: 0 3px; font-size: 14px; line-height: 1;
     }
     .sf-toast-close:hover { color: var(--sf-text); }
+
+    /* Zero-CLS Dim Overlay Mode */
+    .sf-dimmed-host {
+      position: relative !important;
+      contain: layout style;
+    }
+    .sf-dimmed-host > :not(.sf-dim-overlay) {
+      opacity: 0.14 !important;
+      filter: blur(4px) !important;
+      pointer-events: none !important;
+      user-select: none !important;
+      transition: opacity 0.18s ease, filter 0.18s ease;
+    }
+    .sf-dim-overlay {
+      position: absolute; top: 8px; left: 8px; right: 8px; z-index: 3;
+      margin: 0 !important;
+      box-shadow: 0 2px 10px rgba(15, 23, 42, 0.10);
+    }
+
+    /* Segmented Display Mode Control */
+    .sf-seg-wrap { margin: 10px 0 4px; }
+    .sf-seg-label { display: block; font-size: 13px; font-weight: 550; color: var(--sf-text); margin-bottom: 6px; }
+    .sf-seg {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 4px;
+      padding: 3px; border-radius: 9px; border: 1px solid var(--sf-border);
+      background: var(--sf-surface-subtle);
+    }
+    .sf-seg button {
+      border: 1px solid transparent; border-radius: 6px; padding: 5px 8px;
+      background: transparent; color: var(--sf-text-muted);
+      font: 500 12px/1.3 system-ui, -apple-system, sans-serif; cursor: pointer;
+      transition: background-color 0.14s, color 0.14s, border-color 0.14s;
+    }
+    .sf-seg button[aria-pressed="true"] {
+      background: var(--sf-bg); color: var(--sf-text); border-color: var(--sf-border);
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+    }
+    .sf-seg button:focus-visible { outline: 2px solid var(--sf-accent); outline-offset: 1px; }
   `);
 
   const EYE_ICON_SVG =
@@ -1783,8 +2224,21 @@
   }
 
   function extractPostText(el) {
+    const host = location.hostname;
+    if (host.includes("x.com") || host.includes("twitter.com")) {
+      const tweetTexts = el.querySelectorAll('[data-testid="tweetText"]');
+      if (tweetTexts.length > 0) {
+        const parts = [];
+        tweetTexts.forEach((n) => {
+          const t = (n.innerText || n.textContent || "").trim();
+          if (t) parts.push(t);
+        });
+        const joined = parts.join("\n").trim();
+        if (joined.length >= 12) return joined;
+      }
+    }
     const clone = el.cloneNode(true);
-    clone.querySelectorAll(".sf-collapsed-bar, script, style").forEach((n) => n.remove());
+    clone.querySelectorAll(".sf-collapsed-bar, .sf-dim-overlay, script, style").forEach((n) => n.remove());
     return (clone.innerText || clone.textContent || "").trim();
   }
 
@@ -1809,27 +2263,27 @@
     const pol = computePolicyScore(item.scores, prefs.weights);
     item.topIdx = getTopDimIdx(item.scores);
     const dimLabel = DIM_LABELS_ZH[DIM_NAMES[item.topIdx]];
+    const isDim = item.appliedMode === "dim";
     if (item.expanded) {
       item.bar.dataset.expanded = "true";
-      item.label.textContent = `SlopFilter 已展开 · ${dimLabel} (${pol.toFixed(2)})`;
+      item.label.textContent = isDim
+        ? `SlopFilter 已显示 · ${dimLabel} (${pol.toFixed(2)})`
+        : `SlopFilter 已展开 · ${dimLabel} (${pol.toFixed(2)})`;
       item.peekBtn.hidden = true;
-      item.toggleBtn.textContent = "收起内容";
+      item.toggleBtn.textContent = isDim ? "重新弱化" : "收起内容";
       item.toggleBtn.setAttribute("aria-expanded", "true");
     } else {
       delete item.bar.dataset.expanded;
-      item.label.textContent = `SlopFilter 已折叠 · ${dimLabel} (${pol.toFixed(2)})`;
+      item.label.textContent = isDim
+        ? `SlopFilter 已弱化 · ${dimLabel} (${pol.toFixed(2)})`
+        : `SlopFilter 已折叠 · ${dimLabel} (${pol.toFixed(2)})`;
       item.peekBtn.hidden = false;
-      item.toggleBtn.textContent = "展开原文";
+      item.toggleBtn.textContent = isDim ? "清晰显示" : "展开原文";
       item.toggleBtn.setAttribute("aria-expanded", "false");
     }
   }
 
-  function mountBar(item) {
-    if (item.bar) {
-      updateItemBar(item);
-      if (!item.expanded) item.el.classList.add("sf-hidden");
-      return;
-    }
+  function createBarNodes(item) {
     const bar = document.createElement("div");
     bar.className = "sf-collapsed-bar";
 
@@ -1868,95 +2322,311 @@
 
     toggleBtn.addEventListener("click", (e) => {
       e.stopPropagation();
+      item.deferredCollapse = false;
       if (!item.expanded) {
         hidePeekNow();
         item.expanded = true;
-        item.el.classList.remove("sf-hidden");
+        setHashExpanded(item.hash, true);
+        if (item.appliedMode === "dim") item.el.classList.remove("sf-dimmed-host");
+        else item.el.classList.remove("sf-hidden");
       } else {
         item.expanded = false;
-        item.el.classList.add("sf-hidden");
+        setHashExpanded(item.hash, false);
+        if (item.appliedMode === "dim") item.el.classList.add("sf-dimmed-host");
+        else item.el.classList.add("sf-hidden");
       }
       updateItemBar(item);
     });
 
     actions.append(peekBtn, toggleBtn);
     bar.append(label, actions);
-    updateItemBar(item);
-    if (item.el.parentNode) item.el.parentNode.insertBefore(bar, item.el);
-    if (!item.expanded) item.el.classList.add("sf-hidden");
   }
 
   function unmountBar(item) {
     if (peekAnchorBtn && peekAnchorBtn === item.peekBtn) hidePeekNow();
-    item.el.classList.remove("sf-hidden");
+    item.el.classList.remove("sf-hidden", "sf-dimmed-host");
     if (item.bar) item.bar.remove();
     item.bar = null;
     item.label = null;
     item.peekBtn = null;
     item.toggleBtn = null;
-    item.expanded = false;
+    item.appliedMode = "";
+    item.deferredCollapse = false;
   }
 
-  function applyPolicyToItem(item) {
+  function mountBarImmediate(item, mode) {
+    if (item.bar && item.appliedMode !== mode) {
+      const keepExpanded = item.expanded;
+      unmountBar(item);
+      item.expanded = keepExpanded;
+    }
+    if (!item.bar) createBarNodes(item);
+    item.appliedMode = mode;
+
+    if (mode === "dim") {
+      item.bar.classList.add("sf-dim-overlay");
+      if (item.bar.parentNode !== item.el) item.el.insertBefore(item.bar, item.el.firstChild);
+      item.el.classList.remove("sf-hidden");
+      if (item.expanded) item.el.classList.remove("sf-dimmed-host");
+      else item.el.classList.add("sf-dimmed-host");
+    } else {
+      item.bar.classList.remove("sf-dim-overlay");
+      item.el.classList.remove("sf-dimmed-host");
+      if (item.el.parentNode && item.bar.nextSibling !== item.el) {
+        item.el.parentNode.insertBefore(item.bar, item.el);
+      }
+      if (item.expanded) item.el.classList.remove("sf-hidden");
+      else item.el.classList.add("sf-hidden");
+    }
+    updateItemBar(item);
+  }
+
+  // --- Batched rAF DOM Flush with Scroll-Anchor Compensation & Anti-Yank Guard ---
+  const pendingMutations = new Set();
+  const deferredItems = new Set();
+  let domFlushRaf = 0;
+
+  function scheduleDomFlush() {
+    if (domFlushRaf) return;
+    domFlushRaf = requestAnimationFrame(() => {
+      domFlushRaf = 0;
+      if (pendingMutations.size === 0) return;
+      const batch = Array.from(pendingMutations);
+      pendingMutations.clear();
+
+      // Phase 1: Batch ALL DOM reads first (zero layout thrashing)
+      const measured = batch.map((entry) => {
+        const { item, action, mode, fromCache } = entry;
+        if (!item.el.isConnected) return { item, action: "drop" };
+        if (action === "unmount") return { item, action };
+        if (mode === "dim" || item.expanded || fromCache || item.bar) {
+          return { item, action, mode, rect: null, beforeH: 0 };
+        }
+        const rect = item.el.getBoundingClientRect();
+        return { item, action, mode, rect, beforeH: rect.height };
+      });
+
+      // Phase 2: Batch ALL DOM writes
+      const needScrollComp = [];
+      for (const m of measured) {
+        if (m.action === "drop") {
+          processedItems.delete(m.item.el);
+          deferredItems.delete(m.item);
+          continue;
+        }
+        if (m.action === "unmount") {
+          deferredItems.delete(m.item);
+          unmountBar(m.item);
+          continue;
+        }
+        // Anti-yank: if user is actively reading across a newly-scored post, defer collapse until off-screen
+        if (m.rect && m.rect.top < 0 && m.rect.bottom > 0 && !m.item.bar && !m.item.expanded) {
+          m.item.deferredCollapse = true;
+          deferredItems.add(m.item);
+          continue;
+        }
+        deferredItems.delete(m.item);
+        m.item.deferredCollapse = false;
+        mountBarImmediate(m.item, m.mode);
+        if (m.rect && m.rect.bottom <= 0 && m.item.bar && !m.item.expanded) {
+          needScrollComp.push({ item: m.item, beforeH: m.beforeH });
+        }
+      }
+
+      // Phase 3: Compensate scrollY for items collapsed completely above viewport
+      if (needScrollComp.length > 0) {
+        let deltaY = 0;
+        for (const c of needScrollComp) {
+          const afterH = c.item.bar ? c.item.bar.getBoundingClientRect().height : 0;
+          deltaY += afterH - c.beforeH;
+        }
+        if (deltaY !== 0) window.scrollBy(0, deltaY);
+      }
+    });
+  }
+
+  function queueItemPolicy(item, fromCache) {
     const pol = computePolicyScore(item.scores, prefs.weights);
     if (pol >= prefs.threshold) {
-      mountBar(item);
-    } else if (item.bar) {
-      unmountBar(item);
+      pendingMutations.add({ item, action: "mount", mode: prefs.displayMode, fromCache });
+    } else if (item.bar || item.deferredCollapse) {
+      pendingMutations.add({ item, action: "unmount", mode: prefs.displayMode, fromCache: true });
+    } else {
+      return;
     }
+    scheduleDomFlush();
   }
+
+  // Re-evaluate deferred collapses once scrolled out of active reading area
+  let deferCheckTimer = 0;
+  window.addEventListener("scroll", () => {
+    if (deferredItems.size === 0) return;
+    clearTimeout(deferCheckTimer);
+    deferCheckTimer = setTimeout(() => {
+      for (const item of Array.from(deferredItems)) {
+        if (!item.el.isConnected) { deferredItems.delete(item); continue; }
+        const r = item.el.getBoundingClientRect();
+        if (r.bottom <= 0 || r.top >= window.innerHeight) {
+          deferredItems.delete(item);
+          pendingMutations.add({ item, action: "mount", mode: prefs.displayMode, fromCache: false });
+        }
+      }
+      if (pendingMutations.size > 0) scheduleDomFlush();
+    }, 150);
+  }, { passive: true });
 
   function reapplyAllPolicies() {
     for (const [el, item] of processedItems.entries()) {
       if (!el.isConnected) {
         if (item.bar) item.bar.remove();
         processedItems.delete(el);
+        deferredItems.delete(item);
         continue;
       }
-      applyPolicyToItem(item);
+      queueItemPolicy(item, true);
     }
   }
 
-  function processElement(el) {
-    if (!engine) return;
+  // --- Viewport-Prioritized Async Inference Queue ---
+  const scoreQueue = [];
+  const queuedSet = new WeakSet();
+  const visibleNodes = new WeakSet();
+  let drainingQueue = false;
+
+  const visObserver = typeof IntersectionObserver === "function"
+    ? new IntersectionObserver((entries) => {
+        for (const e of entries) {
+          if (e.isIntersecting) visibleNodes.add(e.target);
+          else visibleNodes.delete(e.target);
+        }
+      }, { rootMargin: "300px 0px" })
+    : null;
+
+  function yieldToMain() {
+    if (typeof scheduler !== "undefined" && typeof scheduler.yield === "function") {
+      return scheduler.yield();
+    }
+    return new Promise((r) => setTimeout(r, 0));
+  }
+
+  function registerOrApplyCached(el) {
     if (processedItems.has(el)) {
-      applyPolicyToItem(processedItems.get(el));
-      return;
+      queueItemPolicy(processedItems.get(el), true);
+      return true;
     }
     const text = extractPostText(el);
-    if (text.length < 18) return;
+    if (text.length < 18) return true;
+    const h = hashText(text);
+    const cached = getCachedScores(h);
+    if (!cached) return false;
 
-    let res;
-    try {
-      res = engine.score(text);
-    } catch {
-      return;
-    }
     const item = {
       el,
       text,
-      scores: res.scores,
+      hash: h,
+      scores: cached,
       bar: null,
       label: null,
       peekBtn: null,
       toggleBtn: null,
-      expanded: false,
+      expanded: expandedHashes.has(h),
+      appliedMode: "",
+      deferredCollapse: false,
       topIdx: 0,
     };
     processedItems.set(el, item);
-    applyPolicyToItem(item);
+    queueItemPolicy(item, true);
+    return true;
+  }
+
+  function enqueueUncached(el) {
+    if (!engine || processedItems.has(el) || queuedSet.has(el)) return;
+    const text = extractPostText(el);
+    if (text.length < 18) return;
+    const h = hashText(text);
+    const cached = getCachedScores(h);
+    if (cached) {
+      registerOrApplyCached(el);
+      return;
+    }
+    queuedSet.add(el);
+    if (visObserver) visObserver.observe(el);
+    scoreQueue.push({ el, text, hash: h });
+    drainQueue();
+  }
+
+  async function drainQueue() {
+    if (drainingQueue || !engine) return;
+    drainingQueue = true;
+    try {
+      while (scoreQueue.length > 0 && engine) {
+        // Prioritize in-viewport / near-viewport posts first
+        let pickIdx = 0;
+        for (let i = 0; i < scoreQueue.length; i++) {
+          if (visibleNodes.has(scoreQueue[i].el)) { pickIdx = i; break; }
+        }
+        const job = scoreQueue.splice(pickIdx, 1)[0];
+        queuedSet.delete(job.el);
+        if (visObserver) visObserver.unobserve(job.el);
+        if (!job.el.isConnected || processedItems.has(job.el)) continue;
+
+        const cached = getCachedScores(job.hash);
+        let scores = cached;
+        let fromCache = Boolean(cached);
+        if (!scores) {
+          try {
+            const res = engine.scoreAsync
+              ? await engine.scoreAsync(job.text)
+              : engine.score(job.text);
+            scores = res.scores;
+            setCachedScores(job.hash, scores);
+          } catch {
+            continue;
+          }
+          // Yield after every main-thread inference so scrolling/input stay responsive
+          if (!engine.isWorker) await yieldToMain();
+        }
+
+        if (!job.el.isConnected || processedItems.has(job.el)) continue;
+        const item = {
+          el: job.el,
+          text: job.text,
+          hash: job.hash,
+          scores,
+          bar: null,
+          label: null,
+          peekBtn: null,
+          toggleBtn: null,
+          expanded: expandedHashes.has(job.hash),
+          appliedMode: "",
+          deferredCollapse: false,
+          topIdx: 0,
+        };
+        processedItems.set(job.el, item);
+        queueItemPolicy(item, fromCache);
+      }
+    } finally {
+      drainingQueue = false;
+    }
+  }
+
+  // Immediate 0ms cache-only pass (zero flash on Back/reload even before engine finishes loading!)
+  function applyCachedPass() {
+    for (const sel of getPostSelectors()) {
+      document.querySelectorAll(sel).forEach(registerOrApplyCached);
+    }
   }
 
   function scanPage() {
+    applyCachedPass();
     if (!engine) return;
     for (const sel of getPostSelectors()) {
-      document.querySelectorAll(sel).forEach(processElement);
+      document.querySelectorAll(sel).forEach(enqueueUncached);
     }
   }
 
   function initEngine(forceRefresh = false) {
-    if (activeInitPromise && !forceRefresh) return activeInitPromise;
-    if (activeInitPromise && forceRefresh) return activeInitPromise;
+    if (activeInitPromise) return activeInitPromise;
     toastDismissed = false;
     lastInitWasNetwork = forceRefresh;
     setModelState({
@@ -1987,11 +2657,22 @@
           },
         });
         cacheMeta = loaded.meta;
-        try {
-          engine = createWasmEngine(loaded.wasmBytes, loaded.sfmBytes);
-        } catch {
-          engine = createPureJsEngine(loaded.sfmBytes);
+        if (cacheMeta && cacheMeta.modelSha256 && cacheMeta.modelSha256 !== scoreCacheSha) {
+          loadScoreCache(cacheMeta.modelSha256);
         }
+        if (engine && typeof engine.terminate === "function") engine.terminate();
+
+        let nextEngine = null;
+        try {
+          nextEngine = await createWorkerEngine(loaded.wasmBytes, loaded.sfmBytes);
+        } catch {
+          try {
+            nextEngine = createWasmEngine(loaded.wasmBytes, loaded.sfmBytes);
+          } catch {
+            nextEngine = createPureJsEngine(loaded.sfmBytes);
+          }
+        }
+        engine = nextEngine;
         setModelState({
           phase: "ready",
           version: loaded.meta.version || "1.0.0",
@@ -2042,6 +2723,7 @@
     dlg.setAttribute("aria-labelledby", "sf-dlg-title");
 
     const draftWeights = [...prefs.weights];
+    let draftDisplayMode = prefs.displayMode;
     dlg.innerHTML = `
       <div class="sf-dlg-head">
         <h1 id="sf-dlg-title">SlopFilter 偏好设置</h1>
@@ -2061,6 +2743,14 @@
         </div>
         <div class="sf-progress-wrap" id="sf-dlg-progress-wrap" hidden>
           <progress class="sf-progress" id="sf-dlg-progress" aria-label="模型下载进度"></progress>
+        </div>
+      </div>
+
+      <div class="sf-seg-wrap">
+        <span class="sf-seg-label">处理方式</span>
+        <div class="sf-seg" role="group" aria-label="命中内容处理方式">
+          <button type="button" id="sf-mode-collapse" data-mode="collapse" aria-pressed="${draftDisplayMode === "collapse"}">折叠隐藏</button>
+          <button type="button" id="sf-mode-dim" data-mode="dim" aria-pressed="${draftDisplayMode === "dim"}">原地弱化（零偏移）</button>
         </div>
       </div>
 
@@ -2122,6 +2812,15 @@
     statusListeners.add(updateDialogStatus);
 
     dlg.querySelector("#sf-dlg-x").addEventListener("click", () => dlg.close("cancel"));
+
+    const modeCollapseBtn = dlg.querySelector("#sf-mode-collapse");
+    const modeDimBtn = dlg.querySelector("#sf-mode-dim");
+    const syncModeBtns = () => {
+      modeCollapseBtn.setAttribute("aria-pressed", String(draftDisplayMode === "collapse"));
+      modeDimBtn.setAttribute("aria-pressed", String(draftDisplayMode === "dim"));
+    };
+    modeCollapseBtn.addEventListener("click", () => { draftDisplayMode = "collapse"; syncModeBtns(); });
+    modeDimBtn.addEventListener("click", () => { draftDisplayMode = "dim"; syncModeBtns(); });
 
     const thInput = dlg.querySelector("#sf-th");
     const thVal = dlg.querySelector("#sf-th-val");
@@ -2231,6 +2930,7 @@
           threshold: Number(thInput.value),
           weights: draftWeights,
           manifestUrl: dlg.querySelector("#sf-manifest-url").value.trim() || DEFAULT_MANIFEST_URL,
+          displayMode: draftDisplayMode,
         };
         GM_setValue(PREFS_KEY, prefs);
         reapplyAllPolicies();
@@ -2248,10 +2948,15 @@
   GM_registerMenuCommand("SlopFilter：偏好与模型设置", openSettingsDialog);
   GM_registerMenuCommand("SlopFilter：重新拉取 Release 模型", () => initEngine(true));
 
+  // Synchronous 0ms cache-only pass before MutationObserver/engine boot (prevents flicker on Back/reload)
+  applyCachedPass();
+
   let scanTimer = 0;
   const observer = new MutationObserver(() => {
+    // Immediate cache-only pass so cached posts render collapsed/dimmed on the same frame
+    applyCachedPass();
     clearTimeout(scanTimer);
-    scanTimer = setTimeout(scanPage, 250);
+    scanTimer = setTimeout(scanPage, 80);
   });
   observer.observe(document.documentElement, { childList: true, subtree: true });
 

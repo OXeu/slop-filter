@@ -24,8 +24,12 @@ const samplePayload = new Uint8Array(zlib.gzipSync(Buffer.from("hello slop-filte
 const inflated = Buffer.from(T.gunzipBytes(samplePayload)).toString("utf8");
 assert.equal(inflated, "hello slop-filter 你好世界!");
 
-// 2. Policy score monotonicity sanity
+// 2. Policy score monotonicity & hashText determinism sanity
 assert.ok(T.computePolicyScore([0.9, 0, 0, 0, 0, 0, 0, 0]) > T.computePolicyScore([0.9, 0, 0, 0, 0.9, 0, 0, 0]));
+assert.equal(typeof T.hashText, "function");
+assert.equal(T.hashText("hello 你好"), T.hashText("hello 你好"));
+assert.notEqual(T.hashText("hello 你好"), T.hashText("hello 你好!"));
+assert.equal(T.hashText("test").length, 16);
 
 // 3. Chunked GM_xmlhttpRequest + GM_setValue cache + SHA-256 verification test
 const sfmRaw = fs.readFileSync(sfmPath);
@@ -82,10 +86,13 @@ assert.equal(xhrCalls, 3, "second load should hit GM_setValue cache without netw
 const cases = JSON.parse(fs.readFileSync(casesPath, "utf8"));
 const jsEngine = T.createPureJsEngine(sfmRaw);
 let maxDiff = 0;
+let jsTotalMs = 0;
 for (const c of cases) {
   const jsIds = jsEngine.encode(c.text);
   assert.deepEqual(jsIds, c.token_ids, `token ID mismatch on ${c.name}`);
+  const t0 = performance.now();
   const { scores, tokLen } = jsEngine.score(c.text);
+  jsTotalMs += performance.now() - t0;
   assert.equal(tokLen, c.token_count, `tokLen mismatch on ${c.name}`);
   for (let i = 0; i < c.scores.length; i++) {
     const d = Math.abs(scores[i] - c.scores[i]);
@@ -95,5 +102,5 @@ for (const c of cases) {
 }
 
 console.log(
-  `Userscript Pure-JS + Cache PASS: ${cases.length} cases | max_abs_diff=${maxDiff.toExponential(3)} | script_bytes=${Buffer.byteLength(scriptSrc)}`
+  `Userscript Pure-JS + Cache PASS: ${cases.length} cases | max_abs_diff=${maxDiff.toExponential(3)} | mean=${(jsTotalMs / cases.length).toFixed(1)}ms | script_bytes=${Buffer.byteLength(scriptSrc)}`
 );

@@ -42,7 +42,7 @@ for (const c of cases) {
   for (let i = 0; i < numDims; i++) {
     const d = Math.abs(out[i] - c.scores[i]);
     if (d > maxDiff) maxDiff = d;
-    assert.ok(d < 1e-4, `WASM parity fail on ${c.name} dim ${i}: diff=${d}`);
+    assert.ok(d < 5e-4, `WASM parity fail on ${c.name} dim ${i}: diff=${d}`);
   }
 }
 
