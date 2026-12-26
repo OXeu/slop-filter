@@ -41,27 +41,41 @@ const manifest = {
 };
 const store = new Map();
 let xhrCalls = 0;
+const progressPhases = [];
 const mockGm = {
   gmGet: (k, d) => (store.has(k) ? store.get(k) : d),
   gmSet: (k, v) => store.set(k, v),
   gmDel: (k) => store.delete(k),
-  gmXhr: ({ url, responseType, onload, onerror }) => {
+  gmXhr: ({ url, responseType, onload, onerror, onprogress }) => {
     xhrCalls++;
     if (url.endsWith("manifest.json")) return onload({ status: 200, response: JSON.stringify(manifest) });
-    if (url.endsWith("model.sfm.gz")) return onload({ status: 200, response: sfmGz.buffer.slice(sfmGz.byteOffset, sfmGz.byteOffset + sfmGz.byteLength) });
-    if (url.endsWith("slop_filter_wasm.wasm.gz")) return onload({ status: 200, response: wasmGz.buffer.slice(wasmGz.byteOffset, wasmGz.byteOffset + wasmGz.byteLength) });
+    if (url.endsWith("model.sfm.gz")) {
+      if (onprogress) onprogress({ lengthComputable: true, loaded: Math.floor(sfmGz.length / 2), total: sfmGz.length });
+      return onload({ status: 200, response: sfmGz.buffer.slice(sfmGz.byteOffset, sfmGz.byteOffset + sfmGz.byteLength) });
+    }
+    if (url.endsWith("slop_filter_wasm.wasm.gz")) {
+      if (onprogress) onprogress({ lengthComputable: true, loaded: wasmGz.length, total: wasmGz.length });
+      return onload({ status: 200, response: wasmGz.buffer.slice(wasmGz.byteOffset, wasmGz.byteOffset + wasmGz.byteLength) });
+    }
     return onerror();
   },
+  onProgress: (evt) => progressPhases.push(evt.phase),
 };
 
 const first = await T.loadReleaseArtifacts("http://127.0.0.1:8765/dist/release/manifest.json", mockGm);
 assert.equal(first.source, "network");
 assert.equal(xhrCalls, 3);
+assert.ok(progressPhases.includes("checking"), "missing checking phase");
+assert.ok(progressPhases.includes("downloading_model"), "missing downloading_model phase");
+assert.ok(progressPhases.includes("verifying_model"), "missing verifying_model phase");
+assert.ok(progressPhases.includes("downloading_wasm"), "missing downloading_wasm phase");
 assert.deepEqual(Buffer.from(first.sfmBytes), sfmRaw);
 assert.deepEqual(Buffer.from(first.wasmBytes), wasmRaw);
 
+progressPhases.length = 0;
 const second = await T.loadReleaseArtifacts("http://127.0.0.1:8765/dist/release/manifest.json", mockGm);
 assert.equal(second.source, "cache");
+assert.ok(progressPhases.includes("cache_hit"), "missing cache_hit phase");
 assert.equal(xhrCalls, 3, "second load should hit GM_setValue cache without network calls");
 
 // 4. Token ID + Pure-JS SFM inference parity

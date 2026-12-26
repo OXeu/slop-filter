@@ -4,7 +4,7 @@
 // @homepageURL  https://github.com/OXeu/slop-filter
 // @downloadURL  https://github.com/OXeu/slop-filter/releases/latest/download/slop-filter.user.js
 // @updateURL    https://github.com/OXeu/slop-filter/releases/latest/download/slop-filter.user.js
-// @version      1.0.0
+// @version      1.0.1
 // @description  本地毫秒级 8 维中英文本分类（4 类干扰信号 + 4 类正常内容），按个人偏好屏蔽/忽略/保护。首次运行自动从 GitHub Release 拉取并缓存模型与 WASM（内置纯 JS 兜底引擎）。
 // @author       SlopFilter
 // @match        https://x.com/*
@@ -818,7 +818,7 @@
     };
   }
 
-  function gmRequest(url, responseType, gmXhrFn) {
+  function gmRequest(url, responseType, gmXhrFn, onProgress) {
     const fn = gmXhrFn || (typeof GM_xmlhttpRequest === "function" ? GM_xmlhttpRequest : null);
     if (!fn) return Promise.reject(new Error("GM_xmlhttpRequest unavailable"));
     return new Promise((resolve, reject) => {
@@ -827,6 +827,14 @@
         url,
         responseType,
         timeout: 120000,
+        onprogress: (e) => {
+          if (typeof onProgress === "function") {
+            onProgress({
+              loaded: e && typeof e.loaded === "number" ? e.loaded : 0,
+              total: e && e.lengthComputable && typeof e.total === "number" ? e.total : 0,
+            });
+          }
+        },
         onload: (res) => {
           if (res.status >= 200 && res.status < 300) resolve(res.response);
           else reject(new Error(`HTTP ${res.status} fetching ${url}`));
@@ -872,26 +880,41 @@
     const gmDel = opts.gmDel || ((k) => GM_deleteValue(k));
     const gmXhr = opts.gmXhr || undefined;
     const forceRefresh = Boolean(opts.forceRefresh);
+    const emit = typeof opts.onProgress === "function" ? opts.onProgress : () => {};
 
     const meta = gmGet(CACHE_META_KEY, null);
     let modelGz = !forceRefresh ? loadChunked(MODEL_CHUNK_PREFIX, gmGet) : null;
     let wasmGz = !forceRefresh ? loadChunked(WASM_CHUNK_PREFIX, gmGet) : null;
 
     if (!forceRefresh && meta && modelGz && wasmGz) {
+      emit({ phase: "cache_hit", loaded: modelGz.length, total: modelGz.length, version: meta.version || "" });
+      emit({ phase: "initializing", loaded: 0, total: 0, version: meta.version || "" });
       return { meta, sfmBytes: gunzipBytes(modelGz), wasmBytes: gunzipBytes(wasmGz), source: "cache" };
     }
 
+    emit({ phase: "checking", loaded: 0, total: 0 });
     const manifestText = await gmRequest(manifestUrl, "text", gmXhr);
     const manifest = JSON.parse(manifestText);
     if (!manifest.model || !manifest.wasm) throw new Error("manifest.json missing model or wasm entry");
+    const ver = manifest.version || "0.0.0";
 
     const needModel = forceRefresh || !meta || meta.modelSha256 !== manifest.model.gz_sha256 || !modelGz;
     const needWasm = forceRefresh || !meta || meta.wasmSha256 !== manifest.wasm.gz_sha256 || !wasmGz;
 
     if (needModel) {
       const url = resolveUrl(manifestUrl, manifest.model.file);
-      const buf = await gmRequest(url, "arraybuffer", gmXhr);
+      const expectedTotal = Number(manifest.model.gz_bytes) || 0;
+      emit({ phase: "downloading_model", loaded: 0, total: expectedTotal, version: ver });
+      const buf = await gmRequest(url, "arraybuffer", gmXhr, (p) => {
+        emit({
+          phase: "downloading_model",
+          loaded: p.loaded,
+          total: p.total || expectedTotal,
+          version: ver,
+        });
+      });
       const bytes = new Uint8Array(buf);
+      emit({ phase: "verifying_model", loaded: bytes.length, total: bytes.length, version: ver });
       const digest = await sha256Hex(bytes);
       if (digest && manifest.model.gz_sha256 && digest !== manifest.model.gz_sha256) {
         throw new Error(`Model SHA-256 mismatch: expected ${manifest.model.gz_sha256}, got ${digest}`);
@@ -901,8 +924,18 @@
     }
     if (needWasm) {
       const url = resolveUrl(manifestUrl, manifest.wasm.file);
-      const buf = await gmRequest(url, "arraybuffer", gmXhr);
+      const expectedTotal = Number(manifest.wasm.gz_bytes) || 0;
+      emit({ phase: "downloading_wasm", loaded: 0, total: expectedTotal, version: ver });
+      const buf = await gmRequest(url, "arraybuffer", gmXhr, (p) => {
+        emit({
+          phase: "downloading_wasm",
+          loaded: p.loaded,
+          total: p.total || expectedTotal,
+          version: ver,
+        });
+      });
       const bytes = new Uint8Array(buf);
+      emit({ phase: "verifying_wasm", loaded: bytes.length, total: bytes.length, version: ver });
       const digest = await sha256Hex(bytes);
       if (digest && manifest.wasm.gz_sha256 && digest !== manifest.wasm.gz_sha256) {
         throw new Error(`WASM SHA-256 mismatch: expected ${manifest.wasm.gz_sha256}, got ${digest}`);
@@ -912,7 +945,7 @@
     }
 
     const newMeta = {
-      version: manifest.version || "0.0.0",
+      version: ver,
       manifestUrl,
       modelSha256: manifest.model.gz_sha256,
       modelGzBytes: modelGz.length,
@@ -921,6 +954,7 @@
       updatedAt: new Date().toISOString(),
     };
     gmSet(CACHE_META_KEY, newMeta);
+    emit({ phase: "initializing", loaded: 0, total: 0, version: ver });
     return { meta: newMeta, sfmBytes: gunzipBytes(modelGz), wasmBytes: gunzipBytes(wasmGz), source: "network" };
   }
 
@@ -943,13 +977,45 @@
   }
 
   // =========================================================================
-  // 6. Browser Integration & Native <dialog> Settings UI
+  // 6. Browser Integration, Live Status, Hover-Peek & Native <dialog> UI
   // =========================================================================
   const DEFAULT_PREFS = {
     threshold: 0.6,
     weights: [...DEFAULT_WEIGHTS],
     manifestUrl: DEFAULT_MANIFEST_URL,
   };
+  const ACTIVE_PHASES = new Set([
+    "checking",
+    "downloading_model",
+    "verifying_model",
+    "downloading_wasm",
+    "verifying_wasm",
+    "initializing",
+  ]);
+  const WEIGHT_CHOICES = [
+    { value: 1, label: "屏蔽 (1.0)", tone: "block" },
+    { value: 0.6, label: "轻度过滤 (0.6)", tone: "mild" },
+    { value: 0, label: "忽略 (0.0)", tone: "ignore" },
+    { value: -0.35, label: "轻微保护 (-0.35)", tone: "protect" },
+    { value: -0.6, label: "强保护 (-0.6)", tone: "protect" },
+  ];
+
+  function nearestWeightChoice(w) {
+    return WEIGHT_CHOICES.reduce((a, b) => (Math.abs(b.value - w) < Math.abs(a.value - w) ? b : a));
+  }
+
+  function formatBytes(bytes) {
+    const n = Number(bytes) || 0;
+    if (n <= 0) return "0 KB";
+    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    return `${Math.max(1, Math.round(n / 1024))} KB`;
+  }
+
+  function formatBackendLabel(backend) {
+    if (backend === "wasm-simd128") return "WASM 加速";
+    if (backend === "pure-js") return "纯 JS 引擎";
+    return backend || "未加载";
+  }
 
   function loadPrefs() {
     try {
@@ -962,7 +1028,10 @@
       return {
         threshold: Math.max(0.2, Math.min(0.95, Number(saved.threshold) || 0.6)),
         weights,
-        manifestUrl: typeof saved.manifestUrl === "string" && saved.manifestUrl.trim() ? saved.manifestUrl.trim() : DEFAULT_MANIFEST_URL,
+        manifestUrl:
+          typeof saved.manifestUrl === "string" && saved.manifestUrl.trim()
+            ? saved.manifestUrl.trim()
+            : DEFAULT_MANIFEST_URL,
       };
     } catch {
       return { ...DEFAULT_PREFS, weights: [...DEFAULT_WEIGHTS] };
@@ -972,50 +1041,737 @@
   let prefs = loadPrefs();
   let engine = null;
   let cacheMeta = GM_getValue(CACHE_META_KEY, null);
-  let loadError = "";
-  const seenNodes = new WeakSet();
+  let activeInitPromise = null;
+  let toastHideTimer = 0;
+  let toastDismissed = false;
+  let lastInitWasNetwork = false;
+  const processedItems = new Map();
+  const statusListeners = new Set();
+
+  let modelState = {
+    phase: cacheMeta ? "cached_idle" : "uncached",
+    message: cacheMeta ? `已缓存 · v${cacheMeta.version || "1.0.0"} · ${formatBytes(cacheMeta.modelGzBytes)}` : "尚未缓存模型",
+    detail: "",
+    loaded: 0,
+    total: 0,
+    version: cacheMeta ? cacheMeta.version || "" : "",
+    backend: "",
+    source: cacheMeta ? "cache" : "",
+    error: "",
+  };
+
+  function setModelState(patch) {
+    modelState = { ...modelState, ...patch };
+    statusListeners.forEach((fn) => {
+      try { fn(modelState); } catch { /* ignore UI subscriber errors */ }
+    });
+    renderStatusToast();
+  }
+
+  function isBusyPhase(phase) {
+    return ACTIVE_PHASES.has(phase);
+  }
+
+  function describeModelState(st) {
+    const busy = isBusyPhase(st.phase);
+    let dot = "idle";
+    let text = st.message || "尚未缓存模型";
+    let detail = st.detail || "";
+    let determinate = false;
+    let pct = 0;
+
+    if (st.phase === "ready") {
+      dot = "ready";
+      const sizeStr = cacheMeta ? formatBytes(cacheMeta.modelGzBytes) : "";
+      const verStr = st.version || (cacheMeta && cacheMeta.version) || "1.0.0";
+      const parts = [`模型已就绪`, `v${verStr}`];
+      if (sizeStr) parts.push(sizeStr);
+      parts.push(formatBackendLabel(st.backend));
+      text = parts.join(" · ");
+      detail = st.source === "cache" ? "来自本地缓存" : "已下载并写入缓存";
+    } else if (st.phase === "checking") {
+      dot = "active";
+      text = "正在检查模型清单…";
+      detail = "连接 Release manifest.json";
+    } else if (st.phase === "downloading_model") {
+      dot = "active";
+      if (st.total > 0) {
+        determinate = true;
+        pct = Math.max(0, Math.min(100, Math.round((st.loaded / st.total) * 100)));
+        text = `正在下载模型 · ${formatBytes(st.loaded)} / ${formatBytes(st.total)} (${pct}%)`;
+        detail = st.version ? `版本 v${st.version}` : "SHA-256 校验将在下载后自动执行";
+      } else {
+        text = `正在下载模型 · ${formatBytes(st.loaded)}`;
+        detail = "正在接收模型文件";
+      }
+    } else if (st.phase === "verifying_model") {
+      dot = "active";
+      text = "正在校验并缓存模型…";
+      detail = st.total > 0 ? `SHA-256 校验与分片存储 (${formatBytes(st.total)})` : "SHA-256 校验中";
+    } else if (st.phase === "downloading_wasm") {
+      dot = "active";
+      if (st.total > 0) {
+        determinate = true;
+        pct = Math.max(0, Math.min(100, Math.round((st.loaded / st.total) * 100)));
+        text = `正在下载 WASM 引擎 · ${formatBytes(st.loaded)} / ${formatBytes(st.total)} (${pct}%)`;
+      } else {
+        text = `正在下载 WASM 引擎 · ${formatBytes(st.loaded)}`;
+      }
+      detail = "用于加速本地推理";
+    } else if (st.phase === "verifying_wasm") {
+      dot = "active";
+      text = "正在校验 WASM 引擎…";
+      detail = "SHA-256 校验中";
+    } else if (st.phase === "initializing") {
+      dot = "active";
+      text = "正在解压并初始化引擎…";
+      detail = "准备本地推理运行时";
+    } else if (st.phase === "error") {
+      dot = "error";
+      text = `拉取失败：${st.error || "未知错误"}`;
+      detail = cacheMeta ? "可继续使用已缓存旧模型，或点击重试" : "请检查网络或高级来源设置";
+    } else if (st.phase === "cached_idle") {
+      dot = "idle";
+      text = `已缓存模型 · v${st.version || "1.0.0"} · ${formatBytes(cacheMeta && cacheMeta.modelGzBytes)}`;
+      detail = "等待引擎初始化";
+    } else {
+      dot = "uncached";
+      text = "尚未缓存模型";
+      detail = "点击「重新拉取」从 Release 下载并缓存";
+    }
+
+    return { busy, dot, text, detail, determinate, pct };
+  }
 
   GM_addStyle(`
-    :root { color-scheme: light dark; }
+    :root {
+      color-scheme: light dark;
+      --sf-bg: #ffffff;
+      --sf-surface-subtle: #f7f8fa;
+      --sf-border: #e2e6ec;
+      --sf-border-strong: #cbd2dc;
+      --sf-text: #111827;
+      --sf-text-muted: #5b6472;
+      --sf-accent: #2563eb;
+      --sf-accent-soft: rgba(37, 99, 235, 0.10);
+      --sf-track: #d5dce6;
+      --sf-ok: #16a34a;
+      --sf-warn: #d97706;
+      --sf-err: #dc2626;
+      --sf-shadow: 0 18px 46px rgba(15, 23, 42, 0.14), 0 2px 8px rgba(15, 23, 42, 0.06);
+      --sf-card-shadow: 0 10px 28px rgba(15, 23, 42, 0.14), 0 1px 4px rgba(15, 23, 42, 0.08);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --sf-bg: #14161a;
+        --sf-surface-subtle: #1c1f26;
+        --sf-border: #2a2f3a;
+        --sf-border-strong: #3b4252;
+        --sf-text: #f3f4f6;
+        --sf-text-muted: #9ca3af;
+        --sf-accent: #3b82f6;
+        --sf-accent-soft: rgba(59, 130, 246, 0.18);
+        --sf-track: #374151;
+        --sf-ok: #22c55e;
+        --sf-warn: #f59e0b;
+        --sf-err: #f87171;
+        --sf-shadow: 0 20px 52px rgba(0, 0, 0, 0.55), 0 2px 10px rgba(0, 0, 0, 0.35);
+        --sf-card-shadow: 0 12px 32px rgba(0, 0, 0, 0.5), 0 2px 6px rgba(0, 0, 0, 0.35);
+      }
+    }
+
+    .sf-hidden { display: none !important; }
+
+    /* Collapsed / Expanded Feed Bar */
     .sf-collapsed-bar {
       display: flex; align-items: center; justify-content: space-between; gap: 10px;
-      padding: 8px 12px; margin: 4px 0; border-radius: 8px;
-      border: 1px solid #d9dce1; background: #fff; color: #374151;
-      font: 12px/1.4 system-ui, -apple-system, sans-serif;
+      padding: 7px 10px 7px 12px; margin: 4px 0; border-radius: 8px;
+      border: 1px solid var(--sf-border); background: var(--sf-bg); color: var(--sf-text-muted);
+      font: 12px/1.4 system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+      box-sizing: border-box;
     }
-    @media (prefers-color-scheme: dark) {
-      .sf-collapsed-bar { border-color: #2f333a; background: #14161a; color: #d1d5db; }
+    .sf-collapsed-bar[data-expanded="true"] {
+      color: var(--sf-text);
+      background: var(--sf-bg);
+      border-color: var(--sf-border-strong);
+      margin-bottom: 6px;
     }
-    .sf-collapsed-bar button {
-      border: 1px solid #cfd4dc; background: transparent; color: inherit;
-      border-radius: 6px; padding: 2px 8px; font-size: 12px; cursor: pointer;
+    .sf-bar-label {
+      min-width: 0; flex: 1;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     }
-    .sf-hidden { display: none !important; }
+    .sf-bar-actions {
+      display: flex; align-items: center; gap: 6px; flex-shrink: 0;
+    }
+    .sf-bar-btn {
+      display: inline-flex; align-items: center; gap: 4px;
+      border: 1px solid var(--sf-border); background: var(--sf-bg); color: var(--sf-text);
+      border-radius: 6px; padding: 3px 8px; font: 500 12px/1.3 system-ui, -apple-system, sans-serif;
+      cursor: pointer; white-space: nowrap; transition: border-color 0.15s, background-color 0.15s, color 0.15s;
+    }
+    .sf-bar-btn:hover { border-color: var(--sf-border-strong); background: var(--sf-surface-subtle); }
+    .sf-bar-btn:focus-visible { outline: 2px solid var(--sf-accent); outline-offset: 2px; }
+    .sf-bar-btn svg { width: 13px; height: 13px; flex-shrink: 0; opacity: 0.78; }
+    .sf-peek-btn[aria-expanded="true"] {
+      border-color: var(--sf-accent);
+      color: var(--sf-accent);
+      background: var(--sf-accent-soft);
+    }
+
+    /* Shared Top-Layer Peek Hovercard */
+    .sf-peek-card {
+      position: fixed; inset: auto; margin: 0; z-index: 2147483646;
+      width: min(440px, calc(100vw - 24px));
+      max-height: min(300px, 45vh);
+      display: none; flex-direction: column;
+      border: 1px solid var(--sf-border); border-radius: 10px;
+      background: var(--sf-bg); color: var(--sf-text);
+      box-shadow: var(--sf-card-shadow);
+      font: 13px/1.55 system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+      overflow: hidden; box-sizing: border-box; padding: 0;
+    }
+    .sf-peek-card.sf-peek-open,
+    .sf-peek-card:is(:popover-open, .\:popover-open) {
+      display: flex;
+    }
+    .sf-peek-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px 8px; flex-wrap: wrap;
+      padding: 8px 12px; border-bottom: 1px solid var(--sf-border);
+      background: var(--sf-surface-subtle); flex-shrink: 0;
+      font-size: 11.5px; color: var(--sf-text-muted);
+    }
+    .sf-peek-title { font-weight: 600; color: var(--sf-text); white-space: nowrap; }
+    .sf-peek-dims {
+      display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end;
+      font-variant-numeric: tabular-nums;
+    }
+    .sf-peek-chip {
+      padding: 1px 6px; border-radius: 999px;
+      border: 1px solid var(--sf-border); background: var(--sf-bg); color: var(--sf-text-muted);
+      font-size: 11px; line-height: 1.4;
+    }
+    .sf-peek-body {
+      padding: 10px 12px; overflow-y: auto; overscroll-behavior: contain;
+      white-space: pre-wrap; word-break: break-word; color: var(--sf-text);
+    }
+
+    /* Native <dialog> Settings Panel */
     dialog.sf-dialog {
-      max-width: 520px; width: calc(100vw - 32px); border-radius: 12px;
-      border: 1px solid #d9dce1; background: #fff; color: #111827;
-      padding: 20px; box-shadow: 0 20px 50px rgba(0,0,0,0.18);
-      font: 14px/1.5 system-ui, -apple-system, sans-serif;
-      accent-color: #2563eb;
-    }
-    @media (prefers-color-scheme: dark) {
-      dialog.sf-dialog { border-color: #2f333a; background: #14161a; color: #f3f4f6; }
+      max-width: 520px; width: calc(100vw - 32px); border-radius: 14px;
+      border: 1px solid var(--sf-border); background: var(--sf-bg); color: var(--sf-text);
+      padding: 20px 22px 18px; box-shadow: var(--sf-shadow);
+      font: 13.5px/1.5 system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+      box-sizing: border-box;
     }
     dialog.sf-dialog:modal { overscroll-behavior: contain; }
     dialog.sf-dialog::backdrop {
-      overflow: hidden; overscroll-behavior: contain; background: rgba(15, 23, 42, 0.45);
+      overflow: hidden; overscroll-behavior: contain; background: rgba(15, 23, 42, 0.44);
+      backdrop-filter: blur(2px);
     }
-    .sf-dialog h1 { font-size: 16px; margin: 0 0 12px; font-weight: 600; }
-    .sf-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 8px 0; }
-    .sf-dim-row { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: center; padding: 5px 0; border-bottom: 1px solid rgba(127,127,127,0.16); }
-    .sf-presets { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 12px; }
-    .sf-btn { border: 1px solid #cfd4dc; border-radius: 6px; padding: 5px 10px; background: transparent; color: inherit; cursor: pointer; font-size: 12px; }
-    .sf-btn-primary { background: #2563eb; border-color: #2563eb; color: #fff; }
-    .sf-dialog details { margin-top: 12px; padding-top: 10px; border-top: 1px solid rgba(127,127,127,0.2); font-size: 12px; }
-    .sf-dialog input[type="url"] { width: 100%; padding: 6px 8px; border-radius: 6px; border: 1px solid #cfd4dc; background: transparent; color: inherit; box-sizing: border-box; margin-top: 4px; }
+    @media (max-width: 480px) {
+      dialog.sf-dialog { padding: 16px 16px 14px; }
+    }
+    .sf-status-text[data-wrap="true"] {
+      white-space: normal; word-break: break-word;
+    }
+    .sf-dlg-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px;
+    }
+    .sf-dialog h1 { font-size: 16px; margin: 0; font-weight: 650; letter-spacing: -0.01em; }
+    .sf-icon-close {
+      border: 1px solid transparent; background: transparent; color: var(--sf-text-muted);
+      border-radius: 7px; width: 28px; height: 28px; display: inline-flex; align-items: center; justify-content: center;
+      cursor: pointer; font-size: 16px; line-height: 1;
+    }
+    .sf-icon-close:hover { background: var(--sf-surface-subtle); color: var(--sf-text); }
+    .sf-icon-close:focus-visible { outline: 2px solid var(--sf-accent); outline-offset: 1px; }
+
+    /* Top Model Status Strip */
+    .sf-status-box {
+      border: 1px solid var(--sf-border); border-radius: 10px; padding: 10px 12px;
+      background: var(--sf-bg); margin-bottom: 14px;
+    }
+    .sf-status-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    }
+    .sf-status-main {
+      display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1;
+    }
+    .sf-status-dot {
+      width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: var(--sf-warn);
+    }
+    .sf-status-dot[data-dot="ready"] { background: var(--sf-ok); }
+    .sf-status-dot[data-dot="error"] { background: var(--sf-err); }
+    .sf-status-dot[data-dot="idle"] { background: var(--sf-text-muted); }
+    .sf-status-dot[data-dot="active"] {
+      background: var(--sf-accent);
+      box-shadow: 0 0 0 3px var(--sf-accent-soft);
+      animation: sf-pulse 1.4s ease-in-out infinite;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .sf-status-dot[data-dot="active"] { animation: none; }
+    }
+    @keyframes sf-pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.45; }
+    }
+    .sf-status-copy { min-width: 0; flex: 1; }
+    .sf-status-text {
+      font-size: 12.5px; font-weight: 550; color: var(--sf-text);
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+    .sf-status-detail {
+      font-size: 11.5px; color: var(--sf-text-muted);
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .sf-progress-wrap { margin-top: 8px; }
+    .sf-progress-wrap[hidden] { display: none; }
+
+    /* Styled native <progress> */
+    progress.sf-progress {
+      appearance: none; -webkit-appearance: none;
+      display: block; inline-size: 100%; block-size: 6px;
+      border: 0 solid; border-radius: 999px;
+      background: var(--sf-track);
+      overflow: clip;
+      container-type: inline-size;
+      --progress-bar-indeterminate-size: 32%;
+      --progress-bar-indeterminate-animation-duration: 1.35s;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      progress.sf-progress { --progress-bar-indeterminate-animation-duration: 8s; }
+    }
+    progress.sf-progress:indeterminate {
+      --progress-bar-animation: sf-progress-slide var(--progress-bar-indeterminate-animation-duration) infinite linear;
+    }
+    progress.sf-progress::-webkit-progress-bar { background: transparent; }
+    progress.sf-progress::-webkit-progress-value {
+      background: var(--sf-accent); border-radius: 999px;
+      transition: inline-size 0.2s ease-out;
+      animation: var(--progress-bar-animation, none);
+    }
+    progress.sf-progress::-moz-progress-bar {
+      background: var(--sf-accent); border-radius: 999px;
+      animation: var(--progress-bar-animation, none);
+    }
+    @keyframes sf-progress-slide {
+      from, to { inline-size: var(--progress-bar-indeterminate-size); margin-right: auto; }
+      from { translate: -100%; }
+      to { translate: 100cqi; }
+    }
+
+    /* Threshold Slider Block */
+    .sf-slider-block { margin: 12px 0 14px; }
+    .sf-slider-head {
+      display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px;
+    }
+    .sf-slider-label { font-size: 13px; font-weight: 550; color: var(--sf-text); }
+    .sf-th-badge {
+      display: inline-block; min-width: 44px; text-align: center;
+      padding: 1px 8px; border-radius: 999px;
+      background: var(--sf-accent-soft); color: var(--sf-accent);
+      font: 600 12.5px/1.4 system-ui, -apple-system, sans-serif;
+      font-variant-numeric: tabular-nums;
+    }
+    .sf-range {
+      --slider-track-size: 6px;
+      --slider-thumb-size: 18px;
+      --slider-track-color: var(--sf-track);
+      --slider-fill-color: var(--sf-accent);
+      --attr-min: 0.2;
+      --attr-max: 0.9;
+      --control-value: 0.6;
+      --slider-progress: calc(progress(var(--control-value), var(--attr-min), var(--attr-max)) * 100%);
+      appearance: none; -webkit-appearance: none;
+      display: block; inline-size: 100%; block-size: 28px;
+      margin: 0; padding: 0; border: 0; background: transparent; cursor: pointer;
+    }
+    @supports not (opacity: progress(1, 0, 100)) {
+      .sf-range {
+        --slider-progress: calc((var(--control-value) - var(--attr-min)) / (var(--attr-max) - var(--attr-min)) * 100%);
+      }
+    }
+    .sf-range:focus-visible { outline: 2px solid var(--sf-accent); outline-offset: 2px; border-radius: 6px; }
+    .sf-range::-webkit-slider-runnable-track {
+      block-size: var(--slider-track-size); border: 0; border-radius: 999px;
+      background: linear-gradient(to right, var(--slider-fill-color) var(--slider-progress), var(--slider-track-color) var(--slider-progress));
+    }
+    .sf-range::-webkit-slider-thumb {
+      -webkit-appearance: none; appearance: none; box-sizing: border-box;
+      inline-size: var(--slider-thumb-size); block-size: var(--slider-thumb-size);
+      margin-block-start: calc((var(--slider-track-size) - var(--slider-thumb-size)) / 2);
+      border: 2.5px solid var(--sf-accent); border-radius: 50%;
+      background: var(--sf-bg);
+      box-shadow: 0 1px 4px rgba(15, 23, 42, 0.22);
+      transition: transform 0.12s ease, box-shadow 0.12s ease;
+    }
+    .sf-range:hover::-webkit-slider-thumb { transform: scale(1.08); box-shadow: 0 0 0 4px var(--sf-accent-soft); }
+    .sf-range::-moz-range-track {
+      block-size: var(--slider-track-size); border: 0; border-radius: 999px;
+      background: var(--slider-track-color);
+    }
+    .sf-range::-moz-range-progress {
+      block-size: var(--slider-track-size); border-radius: 999px;
+      background: var(--slider-fill-color);
+    }
+    .sf-range::-moz-range-thumb {
+      box-sizing: border-box;
+      inline-size: var(--slider-thumb-size); block-size: var(--slider-thumb-size);
+      border: 2.5px solid var(--sf-accent); border-radius: 50%;
+      background: var(--sf-bg);
+      box-shadow: 0 1px 4px rgba(15, 23, 42, 0.22);
+    }
+    .sf-slider-scale {
+      display: flex; justify-content: space-between;
+      font-size: 11px; color: var(--sf-text-muted); margin-top: 1px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Presets */
+    .sf-presets { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 14px; }
+    .sf-btn {
+      border: 1px solid var(--sf-border); border-radius: 7px; padding: 5px 10px;
+      background: var(--sf-bg); color: var(--sf-text);
+      cursor: pointer; font: 500 12px/1.35 system-ui, -apple-system, sans-serif;
+      white-space: nowrap; transition: border-color 0.14s, background-color 0.14s, color 0.14s;
+    }
+    .sf-btn:hover:not(:disabled) { border-color: var(--sf-border-strong); background: var(--sf-surface-subtle); }
+    .sf-btn:disabled { opacity: 0.6; cursor: not-allowed; }
+    .sf-btn:focus-visible { outline: 2px solid var(--sf-accent); outline-offset: 2px; }
+    .sf-btn-active {
+      border-color: var(--sf-accent); color: var(--sf-accent); background: var(--sf-accent-soft);
+    }
+    .sf-btn-primary {
+      background: var(--sf-accent); border-color: var(--sf-accent); color: #fff;
+    }
+    .sf-btn-primary:hover:not(:disabled) { filter: brightness(0.95); background: var(--sf-accent); border-color: var(--sf-accent); }
+
+    /* Dimension Rows & Custom Select */
+    .sf-dim-group-title {
+      font-size: 11px; font-weight: 600; color: var(--sf-text-muted);
+      letter-spacing: 0.02em; margin: 10px 0 4px;
+    }
+    .sf-dim-group-title:first-child { margin-top: 0; }
+    .sf-dim-row {
+      display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; align-items: center;
+      padding: 6px 0; border-bottom: 1px solid var(--sf-border);
+    }
+    .sf-dim-row:last-child { border-bottom: 0; }
+    .sf-dim-name {
+      font-size: 13px; color: var(--sf-text);
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+
+    .sf-select {
+      min-width: 134px; padding: 5px 10px; border-radius: 8px;
+      border: 1px solid var(--sf-border); background: var(--sf-bg); color: var(--sf-text);
+      font: 500 12px/1.35 system-ui, -apple-system, sans-serif;
+      cursor: pointer; transition: border-color 0.14s, background-color 0.14s;
+    }
+    @media (max-width: 480px) {
+      .sf-select { min-width: 122px; }
+    }
+    .sf-select:hover { border-color: var(--sf-border-strong); background: var(--sf-surface-subtle); }
+    .sf-select:focus-visible { outline: 2px solid var(--sf-accent); outline-offset: 2px; }
+    .sf-select[data-tone="block"] { color: #b91c1c; border-color: rgba(220, 38, 38, 0.28); background: rgba(220, 38, 38, 0.05); }
+    .sf-select[data-tone="mild"] { color: #b45309; border-color: rgba(217, 119, 6, 0.28); background: rgba(217, 119, 6, 0.06); }
+    .sf-select[data-tone="protect"] { color: #15803d; border-color: rgba(22, 163, 74, 0.28); background: rgba(22, 163, 74, 0.06); }
+    @media (prefers-color-scheme: dark) {
+      .sf-select[data-tone="block"] { color: #fca5a5; border-color: rgba(248, 113, 113, 0.32); background: rgba(248, 113, 113, 0.10); }
+      .sf-select[data-tone="mild"] { color: #fcd34d; border-color: rgba(245, 158, 11, 0.32); background: rgba(245, 158, 11, 0.10); }
+      .sf-select[data-tone="protect"] { color: #86efac; border-color: rgba(34, 197, 94, 0.32); background: rgba(34, 197, 94, 0.10); }
+    }
+
+    /* Progressive enhancement: customizable <select> (Chrome/Edge 135+, Safari 27+) */
+    @supports (appearance: base-select) {
+      .sf-select,
+      .sf-select::picker(select) {
+        appearance: base-select;
+      }
+      .sf-select {
+        display: inline-flex; align-items: center; justify-content: space-between; gap: 8px;
+      }
+      .sf-select::picker-icon {
+        color: currentColor; opacity: 0.65; width: 12px; transition: rotate 0.15s ease;
+      }
+      .sf-select:open::picker-icon { rotate: 180deg; }
+      .sf-select::picker(select) {
+        margin-top: 4px; padding: 4px; border-radius: 10px;
+        border: 1px solid var(--sf-border); background: var(--sf-bg); color: var(--sf-text);
+        box-shadow: var(--sf-card-shadow);
+        overscroll-behavior: contain;
+      }
+      .sf-select option {
+        display: flex; align-items: center; gap: 6px;
+        padding: 6px 10px; border-radius: 6px; font-size: 12.5px; cursor: pointer;
+        color: var(--sf-text); background: transparent;
+      }
+      .sf-select option:hover { background: var(--sf-surface-subtle); }
+      .sf-select option:checked { font-weight: 600; color: var(--sf-accent); }
+      .sf-select option::checkmark { color: var(--sf-accent); }
+    }
+    /* Fallback for browsers without base-select (Firefox / older WebKit) */
+    @supports not (appearance: base-select) {
+      .sf-select {
+        appearance: none; -webkit-appearance: none;
+        padding-right: 26px;
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%236b7280' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+        background-repeat: no-repeat;
+        background-position: right 8px center;
+      }
+      .sf-select option {
+        background-color: var(--sf-bg);
+        color: var(--sf-text);
+      }
+      @media (prefers-color-scheme: dark) {
+        .sf-select {
+          background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%239ca3af' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+        }
+      }
+    }
+
+    /* Advanced details & footer */
+    .sf-dialog details {
+      margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--sf-border); font-size: 12px;
+      color: var(--sf-text-muted);
+    }
+    .sf-dialog summary { cursor: pointer; user-select: none; font-weight: 500; }
+    .sf-dialog summary:hover { color: var(--sf-text); }
+    .sf-dialog input[type="url"] {
+      width: 100%; padding: 6px 9px; border-radius: 7px;
+      border: 1px solid var(--sf-border); background: var(--sf-bg); color: var(--sf-text);
+      box-sizing: border-box; margin-top: 6px; font: 12px/1.4 ui-monospace, SFMono-Regular, monospace;
+    }
+    .sf-dialog input[type="url"]:focus-visible { outline: 2px solid var(--sf-accent); outline-offset: 1px; }
     .sf-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+
+    /* Unobtrusive Bottom-Right Status Toast (only during active download or error) */
+    .sf-toast {
+      position: fixed; right: 16px; bottom: 16px; z-index: 2147483645;
+      width: min(320px, calc(100vw - 32px)); padding: 10px 12px; border-radius: 10px;
+      border: 1px solid var(--sf-border); background: var(--sf-bg); color: var(--sf-text);
+      box-shadow: var(--sf-card-shadow);
+      font: 12px/1.4 system-ui, -apple-system, sans-serif;
+      display: flex; flex-direction: column; gap: 6px; cursor: pointer; box-sizing: border-box;
+    }
+    .sf-toast[hidden] { display: none; }
+    .sf-toast-row { display: flex; align-items: center; gap: 8px; }
+    .sf-toast-text {
+      flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      font-weight: 550; font-variant-numeric: tabular-nums;
+    }
+    .sf-toast-close {
+      border: 0; background: transparent; color: var(--sf-text-muted); cursor: pointer;
+      padding: 0 3px; font-size: 14px; line-height: 1;
+    }
+    .sf-toast-close:hover { color: var(--sf-text); }
   `);
 
+  const EYE_ICON_SVG =
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>';
+
+  // --- Unobtrusive Status Toast ---
+  let toastEl = null;
+  function ensureToast() {
+    if (toastEl && toastEl.isConnected) return toastEl;
+    if (!document.body) return null;
+    toastEl = document.createElement("div");
+    toastEl.id = "sf-status-toast";
+    toastEl.className = "sf-toast";
+    toastEl.setAttribute("role", "status");
+    toastEl.setAttribute("aria-live", "polite");
+    toastEl.hidden = true;
+    toastEl.innerHTML = `
+      <div class="sf-toast-row">
+        <span class="sf-status-dot" id="sf-toast-dot"></span>
+        <span class="sf-toast-text" id="sf-toast-text"></span>
+        <button type="button" class="sf-toast-close" id="sf-toast-close" aria-label="关闭提示">×</button>
+      </div>
+      <progress class="sf-progress" id="sf-toast-progress" hidden></progress>
+    `;
+    toastEl.addEventListener("click", (e) => {
+      if (e.target && e.target.id === "sf-toast-close") {
+        toastDismissed = true;
+        toastEl.hidden = true;
+        return;
+      }
+      openSettingsDialog();
+    });
+    document.body.appendChild(toastEl);
+    return toastEl;
+  }
+
+  function renderStatusToast() {
+    const dlgOpen = Boolean(document.getElementById("sf-settings-dialog"));
+    const el = ensureToast();
+    if (!el) return;
+    clearTimeout(toastHideTimer);
+
+    const view = describeModelState(modelState);
+    const shouldShow =
+      !toastDismissed &&
+      !dlgOpen &&
+      (view.busy || modelState.phase === "error" || (modelState.phase === "ready" && lastInitWasNetwork));
+
+    if (!shouldShow) {
+      el.hidden = true;
+      return;
+    }
+
+    el.hidden = false;
+    el.querySelector("#sf-toast-dot").dataset.dot = view.dot;
+    el.querySelector("#sf-toast-text").textContent = view.text;
+    const prog = el.querySelector("#sf-toast-progress");
+    if (view.busy) {
+      prog.hidden = false;
+      if (view.determinate) {
+        prog.max = 100;
+        prog.value = view.pct;
+      } else {
+        prog.removeAttribute("value");
+      }
+    } else {
+      prog.hidden = true;
+    }
+
+    if (modelState.phase === "ready" && lastInitWasNetwork) {
+      toastHideTimer = setTimeout(() => {
+        if (toastEl && modelState.phase === "ready") toastEl.hidden = true;
+        lastInitWasNetwork = false;
+      }, 2500);
+    }
+  }
+
+  // --- Shared Top-Layer Peek Hovercard ---
+  let peekCard = null;
+  let peekAnchorBtn = null;
+  let peekOpenTimer = 0;
+  let peekCloseTimer = 0;
+  const supportsPopover =
+    typeof HTMLElement !== "undefined" && Object.hasOwn(HTMLElement.prototype, "popover");
+
+  function ensurePeekCard() {
+    if (peekCard && peekCard.isConnected) return peekCard;
+    peekCard = document.createElement("div");
+    peekCard.id = "sf-peek-card";
+    peekCard.className = "sf-peek-card";
+    peekCard.setAttribute("role", "tooltip");
+    if (supportsPopover) peekCard.setAttribute("popover", "manual");
+    peekCard.innerHTML = `
+      <div class="sf-peek-head">
+        <span class="sf-peek-title" id="sf-peek-title">原文速览</span>
+        <span class="sf-peek-dims" id="sf-peek-dims"></span>
+      </div>
+      <div class="sf-peek-body" id="sf-peek-body"></div>
+    `;
+    peekCard.addEventListener("pointerenter", () => clearTimeout(peekCloseTimer));
+    peekCard.addEventListener("pointerleave", () => scheduleHidePeek());
+    document.body.appendChild(peekCard);
+    return peekCard;
+  }
+
+  function positionPeekCard(card, btn) {
+    const r = btn.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const margin = 12;
+    const cardW = Math.min(440, vw - margin * 2);
+    card.style.width = `${cardW}px`;
+
+    let left = r.right - cardW;
+    if (left < margin) left = margin;
+    if (left + cardW > vw - margin) left = vw - margin - cardW;
+    card.style.left = `${Math.round(left)}px`;
+
+    const spaceBelow = vh - r.bottom - margin;
+    const spaceAbove = r.top - margin;
+    const preferBelow = spaceBelow >= 220 || spaceBelow >= spaceAbove;
+    const maxH = Math.max(120, Math.min(300, Math.floor((preferBelow ? spaceBelow : spaceAbove) - 8)));
+    card.style.maxHeight = `${maxH}px`;
+
+    if (preferBelow) {
+      card.style.top = `${Math.round(r.bottom + 6)}px`;
+      card.style.bottom = "auto";
+    } else {
+      card.style.top = "auto";
+      card.style.bottom = `${Math.round(vh - r.top + 6)}px`;
+    }
+  }
+
+  function showPeekFor(item) {
+    clearTimeout(peekCloseTimer);
+    if (item.expanded) return;
+    const card = ensurePeekCard();
+    if (peekAnchorBtn && peekAnchorBtn !== item.peekBtn) {
+      peekAnchorBtn.setAttribute("aria-expanded", "false");
+    }
+    peekAnchorBtn = item.peekBtn;
+    const pol = computePolicyScore(item.scores, prefs.weights);
+    card.querySelector("#sf-peek-title").textContent = `原文速览 · 策略分 ${pol.toFixed(2)}`;
+    const dimsEl = card.querySelector("#sf-peek-dims");
+    dimsEl.textContent = "";
+    const topDims = DIM_NAMES.map((name, i) => ({ name, p: item.scores[i] }))
+      .sort((a, b) => b.p - a.p)
+      .slice(0, 3)
+      .filter((d) => d.p >= 0.15);
+    topDims.forEach((d) => {
+      const chip = document.createElement("span");
+      chip.className = "sf-peek-chip";
+      const shortLabel = DIM_LABELS_ZH[d.name].split(" / ")[0];
+      chip.textContent = `${shortLabel} ${Math.round(d.p * 100)}%`;
+      dimsEl.appendChild(chip);
+    });
+    card.querySelector("#sf-peek-body").textContent = item.text;
+
+    card.classList.add("sf-peek-open");
+    if (supportsPopover) {
+      try {
+        if (!card.matches(":popover-open")) card.showPopover();
+      } catch { /* fallback fixed positioning already applied */ }
+    }
+    positionPeekCard(card, item.peekBtn);
+    item.peekBtn.setAttribute("aria-expanded", "true");
+  }
+
+  function hidePeekNow() {
+    clearTimeout(peekOpenTimer);
+    clearTimeout(peekCloseTimer);
+    if (peekAnchorBtn) {
+      peekAnchorBtn.setAttribute("aria-expanded", "false");
+      peekAnchorBtn = null;
+    }
+    if (!peekCard) return;
+    peekCard.classList.remove("sf-peek-open");
+    if (supportsPopover) {
+      try {
+        if (peekCard.matches(":popover-open")) peekCard.hidePopover();
+      } catch { /* ignore */ }
+    }
+  }
+
+  function scheduleShowPeek(item) {
+    clearTimeout(peekCloseTimer);
+    clearTimeout(peekOpenTimer);
+    peekOpenTimer = setTimeout(() => showPeekFor(item), 130);
+  }
+
+  function scheduleHidePeek() {
+    clearTimeout(peekOpenTimer);
+    clearTimeout(peekCloseTimer);
+    peekCloseTimer = setTimeout(hidePeekNow, 180);
+  }
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && peekAnchorBtn) hidePeekNow();
+  });
+  window.addEventListener("scroll", (e) => {
+    if (!peekAnchorBtn || !peekCard) return;
+    if (e.target && peekCard.contains(e.target)) return;
+    hidePeekNow();
+  }, true);
+
+  // --- Feed Scanning & Persistent Toggleable Bar ---
   function getPostSelectors() {
     const host = location.hostname;
     if (host.includes("x.com") || host.includes("twitter.com")) return ['article[data-testid="tweet"]'];
@@ -1032,11 +1788,143 @@
     return (clone.innerText || clone.textContent || "").trim();
   }
 
+  function getTopDimIdx(scores) {
+    let best = 0;
+    let bestContrib = -Infinity;
+    for (let i = 0; i < NUM_DIMS; i++) {
+      const w = prefs.weights[i];
+      const contrib = w > 0 ? scores[i] * w : -1;
+      if (contrib > bestContrib) {
+        bestContrib = contrib;
+        best = i;
+      }
+    }
+    if (bestContrib <= 0) {
+      for (let i = 1; i < NUM_DIMS; i++) if (scores[i] > scores[best]) best = i;
+    }
+    return best;
+  }
+
+  function updateItemBar(item) {
+    const pol = computePolicyScore(item.scores, prefs.weights);
+    item.topIdx = getTopDimIdx(item.scores);
+    const dimLabel = DIM_LABELS_ZH[DIM_NAMES[item.topIdx]];
+    if (item.expanded) {
+      item.bar.dataset.expanded = "true";
+      item.label.textContent = `SlopFilter 已展开 · ${dimLabel} (${pol.toFixed(2)})`;
+      item.peekBtn.hidden = true;
+      item.toggleBtn.textContent = "收起内容";
+      item.toggleBtn.setAttribute("aria-expanded", "true");
+    } else {
+      delete item.bar.dataset.expanded;
+      item.label.textContent = `SlopFilter 已折叠 · ${dimLabel} (${pol.toFixed(2)})`;
+      item.peekBtn.hidden = false;
+      item.toggleBtn.textContent = "展开原文";
+      item.toggleBtn.setAttribute("aria-expanded", "false");
+    }
+  }
+
+  function mountBar(item) {
+    if (item.bar) {
+      updateItemBar(item);
+      if (!item.expanded) item.el.classList.add("sf-hidden");
+      return;
+    }
+    const bar = document.createElement("div");
+    bar.className = "sf-collapsed-bar";
+
+    const label = document.createElement("span");
+    label.className = "sf-bar-label";
+
+    const actions = document.createElement("div");
+    actions.className = "sf-bar-actions";
+
+    const peekBtn = document.createElement("button");
+    peekBtn.type = "button";
+    peekBtn.className = "sf-bar-btn sf-peek-btn";
+    peekBtn.setAttribute("aria-expanded", "false");
+    peekBtn.setAttribute("aria-label", "悬浮速览原文");
+    peekBtn.innerHTML = `${EYE_ICON_SVG}<span>速览</span>`;
+
+    const toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.className = "sf-bar-btn sf-toggle-btn";
+    toggleBtn.setAttribute("aria-expanded", "false");
+
+    item.bar = bar;
+    item.label = label;
+    item.peekBtn = peekBtn;
+    item.toggleBtn = toggleBtn;
+
+    peekBtn.addEventListener("pointerenter", () => scheduleShowPeek(item));
+    peekBtn.addEventListener("pointerleave", () => scheduleHidePeek());
+    peekBtn.addEventListener("focus", () => showPeekFor(item));
+    peekBtn.addEventListener("blur", () => scheduleHidePeek());
+    peekBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (peekAnchorBtn === peekBtn) hidePeekNow();
+      else showPeekFor(item);
+    });
+
+    toggleBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (!item.expanded) {
+        hidePeekNow();
+        item.expanded = true;
+        item.el.classList.remove("sf-hidden");
+      } else {
+        item.expanded = false;
+        item.el.classList.add("sf-hidden");
+      }
+      updateItemBar(item);
+    });
+
+    actions.append(peekBtn, toggleBtn);
+    bar.append(label, actions);
+    updateItemBar(item);
+    if (item.el.parentNode) item.el.parentNode.insertBefore(bar, item.el);
+    if (!item.expanded) item.el.classList.add("sf-hidden");
+  }
+
+  function unmountBar(item) {
+    if (peekAnchorBtn && peekAnchorBtn === item.peekBtn) hidePeekNow();
+    item.el.classList.remove("sf-hidden");
+    if (item.bar) item.bar.remove();
+    item.bar = null;
+    item.label = null;
+    item.peekBtn = null;
+    item.toggleBtn = null;
+    item.expanded = false;
+  }
+
+  function applyPolicyToItem(item) {
+    const pol = computePolicyScore(item.scores, prefs.weights);
+    if (pol >= prefs.threshold) {
+      mountBar(item);
+    } else if (item.bar) {
+      unmountBar(item);
+    }
+  }
+
+  function reapplyAllPolicies() {
+    for (const [el, item] of processedItems.entries()) {
+      if (!el.isConnected) {
+        if (item.bar) item.bar.remove();
+        processedItems.delete(el);
+        continue;
+      }
+      applyPolicyToItem(item);
+    }
+  }
+
   function processElement(el) {
-    if (!engine || seenNodes.has(el)) return;
+    if (!engine) return;
+    if (processedItems.has(el)) {
+      applyPolicyToItem(processedItems.get(el));
+      return;
+    }
     const text = extractPostText(el);
     if (text.length < 18) return;
-    seenNodes.add(el);
 
     let res;
     try {
@@ -1044,25 +1932,19 @@
     } catch {
       return;
     }
-    const pol = computePolicyScore(res.scores, prefs.weights);
-    if (pol < prefs.threshold) return;
-
-    let topIdx = 0;
-    for (let i = 1; i < NUM_DIMS; i++) if (res.scores[i] > res.scores[topIdx]) topIdx = i;
-    const bar = document.createElement("div");
-    bar.className = "sf-collapsed-bar";
-    const label = document.createElement("span");
-    label.textContent = `SlopFilter 已折叠 · ${DIM_LABELS_ZH[DIM_NAMES[topIdx]]} (${pol.toFixed(2)})`;
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.textContent = "展开原文";
-    btn.addEventListener("click", () => {
-      el.classList.remove("sf-hidden");
-      bar.remove();
-    });
-    bar.append(label, btn);
-    el.parentNode && el.parentNode.insertBefore(bar, el);
-    el.classList.add("sf-hidden");
+    const item = {
+      el,
+      text,
+      scores: res.scores,
+      bar: null,
+      label: null,
+      peekBtn: null,
+      toggleBtn: null,
+      expanded: false,
+      topIdx: 0,
+    };
+    processedItems.set(el, item);
+    applyPolicyToItem(item);
   }
 
   function scanPage() {
@@ -1072,88 +1954,235 @@
     }
   }
 
-  async function initEngine(forceRefresh = false) {
-    loadError = "";
-    try {
-      const loaded = await loadReleaseArtifacts(prefs.manifestUrl, { forceRefresh });
-      cacheMeta = loaded.meta;
+  function initEngine(forceRefresh = false) {
+    if (activeInitPromise && !forceRefresh) return activeInitPromise;
+    if (activeInitPromise && forceRefresh) return activeInitPromise;
+    toastDismissed = false;
+    lastInitWasNetwork = forceRefresh;
+    setModelState({
+      phase: "checking",
+      loaded: 0,
+      total: 0,
+      error: "",
+    });
+    const promise = (async () => {
       try {
-        engine = createWasmEngine(loaded.wasmBytes, loaded.sfmBytes);
-      } catch {
-        engine = createPureJsEngine(loaded.sfmBytes);
+        const loaded = await loadReleaseArtifacts(prefs.manifestUrl, {
+          forceRefresh,
+          onProgress: (evt) => {
+            if (evt.phase === "cache_hit") {
+              lastInitWasNetwork = false;
+              return;
+            }
+            if (evt.phase === "downloading_model" || evt.phase === "downloading_wasm") {
+              lastInitWasNetwork = true;
+            }
+            setModelState({
+              phase: evt.phase,
+              loaded: evt.loaded || 0,
+              total: evt.total || 0,
+              version: evt.version || modelState.version,
+              error: "",
+            });
+          },
+        });
+        cacheMeta = loaded.meta;
+        try {
+          engine = createWasmEngine(loaded.wasmBytes, loaded.sfmBytes);
+        } catch {
+          engine = createPureJsEngine(loaded.sfmBytes);
+        }
+        setModelState({
+          phase: "ready",
+          version: loaded.meta.version || "1.0.0",
+          backend: engine.backend,
+          source: loaded.source,
+          loaded: 0,
+          total: 0,
+          error: "",
+        });
+        scanPage();
+      } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        setModelState({
+          phase: "error",
+          error: msg,
+          loaded: 0,
+          total: 0,
+        });
+        console.warn("[SlopFilter] model load failed:", msg);
+      } finally {
+        activeInitPromise = null;
       }
-      scanPage();
-    } catch (err) {
-      loadError = err && err.message ? err.message : String(err);
-      console.warn("[SlopFilter] model load failed:", loadError);
-    }
+    })();
+    activeInitPromise = promise;
+    return promise;
+  }
+
+  // --- Native <dialog> Settings Panel ---
+  function syncRangeVars(slider) {
+    slider.style.setProperty("--attr-min", slider.min || 0.2);
+    slider.style.setProperty("--attr-max", slider.max || 0.9);
+    slider.style.setProperty("--control-value", slider.value);
+  }
+
+  function weightsMatchPreset(draftWeights, presetWeights) {
+    return presetWeights.every((pw, i) => Math.abs(nearestWeightChoice(draftWeights[i]).value - pw) < 0.01);
   }
 
   function openSettingsDialog() {
     let dlg = document.getElementById("sf-settings-dialog");
     if (dlg) dlg.remove();
+    hidePeekNow();
+
     dlg = document.createElement("dialog");
     dlg.id = "sf-settings-dialog";
     dlg.className = "sf-dialog";
+    dlg.setAttribute("closedby", "any");
     dlg.setAttribute("aria-labelledby", "sf-dlg-title");
 
     const draftWeights = [...prefs.weights];
-    const metaText = cacheMeta
-      ? `版本 ${cacheMeta.version} · 模型 ${(cacheMeta.modelGzBytes / 1024).toFixed(0)} KB · 引擎 ${engine ? engine.backend : "未加载"}`
-      : loadError
-      ? `加载失败：${loadError}`
-      : "尚未缓存模型";
-
     dlg.innerHTML = `
-      <h1 id="sf-dlg-title">SlopFilter 偏好设置</h1>
-      <div class="sf-row">
-        <label for="sf-th">折叠阈值：<strong id="sf-th-val">${prefs.threshold.toFixed(2)}</strong></label>
-        <input id="sf-th" type="range" min="0.20" max="0.90" step="0.05" value="${prefs.threshold}">
+      <div class="sf-dlg-head">
+        <h1 id="sf-dlg-title">SlopFilter 偏好设置</h1>
+        <button type="button" class="sf-icon-close" id="sf-dlg-x" aria-label="关闭设置">×</button>
       </div>
+
+      <div class="sf-status-box">
+        <div class="sf-status-row">
+          <div class="sf-status-main">
+            <span class="sf-status-dot" id="sf-dlg-dot"></span>
+            <div class="sf-status-copy" role="status" aria-live="polite">
+              <div class="sf-status-text" id="sf-dlg-status-text"></div>
+              <div class="sf-status-detail" id="sf-dlg-status-detail"></div>
+            </div>
+          </div>
+          <button type="button" class="sf-btn" id="sf-refresh-model">重新拉取</button>
+        </div>
+        <div class="sf-progress-wrap" id="sf-dlg-progress-wrap" hidden>
+          <progress class="sf-progress" id="sf-dlg-progress" aria-label="模型下载进度"></progress>
+        </div>
+      </div>
+
+      <div class="sf-slider-block">
+        <div class="sf-slider-head">
+          <label for="sf-th" class="sf-slider-label">折叠阈值</label>
+          <output id="sf-th-val" class="sf-th-badge" for="sf-th">${prefs.threshold.toFixed(2)}</output>
+        </div>
+        <input id="sf-th" class="sf-range" type="range" min="0.20" max="0.90" step="0.05" value="${prefs.threshold.toFixed(2)}">
+        <div class="sf-slider-scale"><span>0.20 严格</span><span>0.90 宽松</span></div>
+      </div>
+
       <div class="sf-presets" id="sf-preset-row"></div>
       <div id="sf-dim-list"></div>
+
       <details>
-        <summary>模型缓存与高级来源</summary>
-        <p style="margin:6px 0;">${metaText}</p>
-        <label for="sf-manifest-url">Manifest URL</label>
+        <summary>高级来源设置</summary>
+        <label for="sf-manifest-url" style="display:block; margin-top:8px;">Manifest URL</label>
         <input id="sf-manifest-url" type="url" value="${prefs.manifestUrl.replace(/"/g, "&quot;")}">
-        <div style="margin-top:8px;">
-          <button type="button" class="sf-btn" id="sf-refresh-model">重新拉取模型</button>
-        </div>
       </details>
+
       <form method="dialog" class="sf-actions">
         <button type="submit" value="cancel" class="sf-btn">取消</button>
         <button type="submit" value="save" class="sf-btn sf-btn-primary" autofocus>保存并应用</button>
       </form>
     `;
 
+    const dlgDot = dlg.querySelector("#sf-dlg-dot");
+    const dlgStatusText = dlg.querySelector("#sf-dlg-status-text");
+    const dlgStatusDetail = dlg.querySelector("#sf-dlg-status-detail");
+    const dlgProgWrap = dlg.querySelector("#sf-dlg-progress-wrap");
+    const dlgProg = dlg.querySelector("#sf-dlg-progress");
+    const refreshBtn = dlg.querySelector("#sf-refresh-model");
+
+    function updateDialogStatus(st) {
+      const view = describeModelState(st);
+      if (st.phase === "ready") lastInitWasNetwork = false;
+      dlgDot.dataset.dot = view.dot;
+      dlgStatusText.textContent = view.text;
+      dlgStatusText.dataset.wrap = st.phase === "error" ? "true" : "false";
+      dlgStatusDetail.textContent = view.detail;
+      dlgStatusDetail.hidden = !view.detail;
+      refreshBtn.disabled = view.busy;
+      refreshBtn.textContent = view.busy ? "拉取中…" : st.phase === "error" ? "重试拉取" : "重新拉取";
+      if (view.busy) {
+        dlgProgWrap.hidden = false;
+        if (view.determinate) {
+          dlgProg.max = 100;
+          dlgProg.value = view.pct;
+        } else {
+          dlgProg.removeAttribute("value");
+        }
+      } else {
+        dlgProgWrap.hidden = true;
+      }
+    }
+
+    updateDialogStatus(modelState);
+    statusListeners.add(updateDialogStatus);
+
+    dlg.querySelector("#sf-dlg-x").addEventListener("click", () => dlg.close("cancel"));
+
     const thInput = dlg.querySelector("#sf-th");
     const thVal = dlg.querySelector("#sf-th-val");
-    thInput.addEventListener("input", () => { thVal.textContent = Number(thInput.value).toFixed(2); });
+    syncRangeVars(thInput);
+    thInput.addEventListener("input", () => {
+      syncRangeVars(thInput);
+      thVal.textContent = Number(thInput.value).toFixed(2);
+      thInput.setAttribute("aria-valuetext", Number(thInput.value).toFixed(2));
+    });
+
+    const presetButtons = [];
+    function refreshPresetHighlights() {
+      presetButtons.forEach(({ btn, weights }) => {
+        btn.classList.toggle("sf-btn-active", weightsMatchPreset(draftWeights, weights));
+      });
+    }
 
     const dimList = dlg.querySelector("#sf-dim-list");
     const selects = [];
-    DIM_NAMES.forEach((name, idx) => {
-      const row = document.createElement("div");
-      row.className = "sf-dim-row";
-      const lbl = document.createElement("span");
-      lbl.textContent = DIM_LABELS_ZH[name];
-      const sel = document.createElement("select");
-      sel.innerHTML = `
-        <option value="1">屏蔽 (1.0)</option>
-        <option value="0.6">轻度过滤 (0.6)</option>
-        <option value="0">忽略 (0.0)</option>
-        <option value="-0.35">轻微保护 (-0.35)</option>
-        <option value="-0.6">强保护 (-0.6)</option>
-      `;
-      const best = [1, 0.6, 0, -0.35, -0.6].reduce((a, b) =>
-        Math.abs(b - draftWeights[idx]) < Math.abs(a - draftWeights[idx]) ? b : a
-      );
-      sel.value = String(best);
-      sel.addEventListener("change", () => { draftWeights[idx] = Number(sel.value); });
-      selects.push(sel);
-      row.append(lbl, sel);
-      dimList.appendChild(row);
+    const groups = [
+      { title: "干扰信号 · 4 维", indices: [0, 1, 2, 3] },
+      { title: "正常内容 · 4 维", indices: [4, 5, 6, 7] },
+    ];
+    groups.forEach((grp) => {
+      const gt = document.createElement("div");
+      gt.className = "sf-dim-group-title";
+      gt.textContent = grp.title;
+      dimList.appendChild(gt);
+
+      grp.indices.forEach((idx) => {
+        const name = DIM_NAMES[idx];
+        const row = document.createElement("div");
+        row.className = "sf-dim-row";
+        const lbl = document.createElement("label");
+        lbl.className = "sf-dim-name";
+        lbl.setAttribute("for", `sf-dim-sel-${idx}`);
+        lbl.textContent = DIM_LABELS_ZH[name];
+
+        const sel = document.createElement("select");
+        sel.id = `sf-dim-sel-${idx}`;
+        sel.name = `sf_dim_${name}`;
+        sel.className = "sf-select";
+        WEIGHT_CHOICES.forEach((opt) => {
+          const o = document.createElement("option");
+          o.value = String(opt.value);
+          o.textContent = opt.label;
+          sel.appendChild(o);
+        });
+        const best = nearestWeightChoice(draftWeights[idx]);
+        sel.value = String(best.value);
+        sel.dataset.tone = best.tone;
+        sel.addEventListener("change", () => {
+          const val = Number(sel.value);
+          draftWeights[idx] = val;
+          sel.dataset.tone = nearestWeightChoice(val).tone;
+          refreshPresetHighlights();
+        });
+        selects[idx] = sel;
+        row.append(lbl, sel);
+        dimList.appendChild(row);
+      });
     });
 
     const presetRow = dlg.querySelector("#sf-preset-row");
@@ -1164,24 +2193,37 @@
       b.textContent = p.label;
       b.addEventListener("click", () => {
         p.weights.forEach((w, idx) => {
-          draftWeights[idx] = w;
-          const best = [1, 0.6, 0, -0.35, -0.6].reduce((a, c) =>
-            Math.abs(c - w) < Math.abs(a - w) ? c : a
-          );
-          selects[idx].value = String(best);
+          const choice = nearestWeightChoice(w);
+          draftWeights[idx] = choice.value;
+          selects[idx].value = String(choice.value);
+          selects[idx].dataset.tone = choice.tone;
         });
+        refreshPresetHighlights();
       });
+      presetButtons.push({ btn: b, weights: p.weights });
       presetRow.appendChild(b);
     });
+    refreshPresetHighlights();
 
-    dlg.querySelector("#sf-refresh-model").addEventListener("click", async () => {
+    refreshBtn.addEventListener("click", () => {
       prefs.manifestUrl = dlg.querySelector("#sf-manifest-url").value.trim() || DEFAULT_MANIFEST_URL;
       GM_setValue(PREFS_KEY, prefs);
-      await initEngine(true);
-      dlg.close("cancel");
+      initEngine(true);
     });
 
+    // Safari fallback for closedby="any" light dismiss
+    if (!("closedBy" in HTMLDialogElement.prototype)) {
+      const outside = (e) => {
+        const r = dlg.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      let pressedOut = false;
+      dlg.addEventListener("pointerdown", (e) => { pressedOut = outside(e); });
+      dlg.addEventListener("pointerup", (e) => { if (pressedOut && outside(e)) dlg.close("cancel"); });
+    }
+
     dlg.addEventListener("close", () => {
+      statusListeners.delete(updateDialogStatus);
       const rv = dlg.returnValue;
       dlg.returnValue = "";
       if (rv === "save") {
@@ -1191,12 +2233,15 @@
           manifestUrl: dlg.querySelector("#sf-manifest-url").value.trim() || DEFAULT_MANIFEST_URL,
         };
         GM_setValue(PREFS_KEY, prefs);
+        reapplyAllPolicies();
         scanPage();
       }
       dlg.remove();
+      renderStatusToast();
     });
 
     document.body.appendChild(dlg);
+    renderStatusToast();
     dlg.showModal();
   }
 
